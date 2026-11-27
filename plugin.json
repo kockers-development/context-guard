@@ -1,0 +1,27 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "context-monitor",
+  "displayName": "Context Monitor",
+  "version": "1.0.0",
+  "description": "Боковая панель: следит за заполнением контекста и чтением кэша, сжимает сессию (/compact).",
+  "logo": "assets/logo.svg",
+  "author": {
+    "name": "Kockers Development",
+    "url": "https://github.com/kockers-development"
+  },
+  "homepage": "https://github.com/kockers-development/context-monitor",
+  "repository": "https://github.com/kockers-development/context-monitor",
+  "license": "MIT",
+  "keywords": [
+    "context",
+    "tokens",
+    "cache",
+    "compact",
+    "monitor"
+  ],
+  "suggestedPrompts": [
+    "Открой панель контекста текущей сессии",
+    "Покажи, сколько токенов сейчас занято в контексте",
+    "Настрой лимит контекста для этого проекта на 250 тысяч"
+  ]
+}
