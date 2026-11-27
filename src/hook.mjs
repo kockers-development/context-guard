@@ -1,6 +1,6 @@
 import { recordHookSession, resolveDataDir } from './transcript-reader.mjs';
 
-const MAX_STDIN_BYTES = 65536;
+const MAX_STDIN_BYTES = 2 * 1024 * 1024;
 
 async function readStdinJson() {
   if (process.stdin.isTTY) return null;
@@ -9,7 +9,7 @@ async function readStdinJson() {
   try {
     for await (const chunk of process.stdin) {
       total += chunk.length;
-      if (total > MAX_STDIN_BYTES) break;
+      if (total > MAX_STDIN_BYTES) return null;
       chunks.push(chunk);
     }
     const text = Buffer.concat(chunks).toString('utf8').trim();
@@ -28,6 +28,9 @@ async function main() {
       recordHookSession(
         {
           conversationId: payload.conversationId,
+          parentConversationId: payload.parentConversationId || '',
+          isSubagent: Boolean(payload.isSubagent),
+          transcriptPath: typeof payload.transcriptPath === 'string' ? payload.transcriptPath : '',
           cwd: payload.cwd || '',
           workspacePaths: Array.isArray(payload.workspacePaths) ? payload.workspacePaths : [],
           event,

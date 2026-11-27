@@ -5,7 +5,10 @@ const VERSION = typeof __PLUGIN_VERSION__ === 'string' ? __PLUGIN_VERSION__ : '1
 const app = new App({ name: 'Context Monitor', version: VERSION }, {});
 
 let latestSnapshot = null;
+let pinnedConversationId = '';
 let inFlight = false;
+let pendingManualRefresh = false;
+let compactInFlight = false;
 let pollTimer = null;
 let pollIntervalMs = 3000;
 let canSendMessage = false;
@@ -13,7 +16,12 @@ let canOpenLinks = false;
 let customInputFocused = false;
 let refreshFeedbackTimer = null;
 let tooltipHideTimer = null;
+let lastHeroRendered = false;
 let lastStatsKey = '';
+let lastControlsKey = '';
+let lastUpdateKey = '';
+let requestSeq = 0;
+let appliedSeq = 0;
 
 const sessionDotEl = document.getElementById('sessionDot');
 const sessionTitleEl = document.getElementById('sessionTitle');
@@ -70,42 +78,42 @@ function phaseMeta(u, s) {
     case 'compacted':
       return {
         barClass: 'ok',
-        dotClass: 't-dot',
         text: 'Контекст сжат',
-        chipClass: 't-chip',
+        chipClass: 't-chip cm-status-chip',
         chipDot: 't-dot',
         chipLabel: 'Сжато',
-        pctStyle: '',
+        pctBg: '',
+        pctColor: '',
       };
     case 'over_limit':
       return {
         barClass: 'danger',
-        dotClass: 't-dot err',
         text: `Лимит ${fmtTokensRu(s.window)} превышен — сожми контекст`,
-        chipClass: 't-chip ac',
+        chipClass: 't-chip ac cm-status-chip',
         chipDot: 't-dot err',
         chipLabel: 'Лимит превышен',
-        pctStyle: 'style="background: var(--danger-soft); color: var(--danger);"',
+        pctBg: 'var(--danger-soft)',
+        pctColor: 'var(--danger)',
       };
     case 'warn':
       return {
         barClass: 'warn',
-        dotClass: 't-dot ac',
         text: `Заполнено ${u.pct}% — сожми контекст`,
-        chipClass: 't-chip ac',
+        chipClass: 't-chip ac cm-status-chip',
         chipDot: 't-dot ac',
         chipLabel: 'Близко к лимиту',
-        pctStyle: 'style="background: var(--accent-soft); color: var(--accent-text);"',
+        pctBg: 'var(--accent-soft)',
+        pctColor: 'var(--accent-text)',
       };
     default:
       return {
         barClass: 'ok',
-        dotClass: 't-dot',
         text: `Свободно ${fmtTokensRu(u.remainingTokens)} из ${fmtTokensRu(s.window)}`,
-        chipClass: 't-chip',
+        chipClass: 't-chip cm-status-chip',
         chipDot: 't-dot',
         chipLabel: 'В норме',
-        pctStyle: '',
+        pctBg: '',
+        pctColor: '',
       };
   }
 }
@@ -142,8 +150,13 @@ function renderHeader(snap) {
 }
 
 function renderUpdateBar(update) {
-  if (!update?.hasUpdate || !update.releaseUrl) {
+  const key = update?.hasUpdate && update.releaseUrl ? `${update.latestVersion}|${update.releaseUrl}|${canOpenLinks}` : '';
+  if (key === lastUpdateKey) return;
+  lastUpdateKey = key;
+
+  if (!key) {
     updateBarEl.hidden = true;
+    updateBarEl.innerHTML = '';
     return;
   }
   updateBarEl.hidden = false;
@@ -164,14 +177,79 @@ function renderUpdateBar(update) {
   }
 }
 
-function renderSnapshot(snap) {
+function renderHero(u, s) {
+  const meta = phaseMeta(u, s);
+  const pctWidth = Math.min(100, Math.max(0, u.pct));
+  const warnPct = Math.round((s.warnRatio || 0.85) * 100);
+
+  if (!lastHeroRendered) {
+    heroContentEl.innerHTML = `
+      <div class="cm-hero">
+        <div class="cm-hero-num">
+          <b id="heroVal"></b>
+          <span id="heroCap" class="cm-hero-cap"></span>
+        </div>
+        <span id="heroPct" class="t-chip num"></span>
+      </div>
+
+      <div class="cm-progress-wrap">
+        <div class="cm-progress">
+          <i id="heroBar" style="width: 0%;"></i>
+        </div>
+        <div id="heroMarker" class="cm-marker"></div>
+      </div>
+
+      <div class="t-pocket">
+        <div class="cm-status-row">
+          <span id="heroStatusText" class="cm-status-text"></span>
+          <span id="heroStatusChip"><span id="heroStatusDot"></span><span id="heroStatusLabel"></span></span>
+        </div>
+      </div>
+    `;
+    lastHeroRendered = true;
+  }
+
+  document.getElementById('heroVal').textContent = fmtTokensRu(u.currentContext);
+  document.getElementById('heroCap').textContent = `/ ${fmtTokensRu(s.window)}`;
+  const pctEl = document.getElementById('heroPct');
+  pctEl.textContent = `${u.pct}%`;
+  pctEl.style.background = meta.pctBg;
+  pctEl.style.color = meta.pctColor;
+
+  const barEl = document.getElementById('heroBar');
+  barEl.className = meta.barClass;
+  barEl.style.width = `${pctWidth}%`;
+
+  const markerEl = document.getElementById('heroMarker');
+  markerEl.style.left = `${warnPct}%`;
+  markerEl.title = `Предупреждение с ${warnPct}% лимита`;
+
+  document.getElementById('heroStatusText').textContent = meta.text;
+  document.getElementById('heroStatusChip').className = meta.chipClass;
+  document.getElementById('heroStatusDot').className = meta.chipDot;
+  document.getElementById('heroStatusLabel').textContent = meta.chipLabel;
+}
+
+function renderSnapshot(snap, seq = null) {
   if (!snap) return;
+  if (seq !== null) {
+    if (seq < appliedSeq) return;
+    appliedSeq = seq;
+  }
+
+  if (!pinnedConversationId && snap.session?.id) {
+    pinnedConversationId = snap.session.id;
+  }
+
   latestSnapshot = snap;
   renderHeader(snap);
   renderUpdateBar(snap.update);
   updatePollCadence(Boolean(snap.session?.isRunning));
 
   if (!snap.session || !snap.usage) {
+    lastHeroRendered = false;
+    lastStatsKey = '';
+    lastControlsKey = '';
     heroContentEl.innerHTML = `
       <div class="t-empty">
         <div class="circ"><i data-icon="activity" data-size="20"></i></div>
@@ -187,103 +265,85 @@ function renderSnapshot(snap) {
 
   const u = snap.usage;
   const s = snap.settings;
-  const meta = phaseMeta(u, s);
-  const pctWidth = Math.min(100, Math.max(0, u.pct));
   const warnPct = Math.round((s.warnRatio || 0.85) * 100);
   const windowK = Math.round(s.window / 1000);
 
-  heroContentEl.innerHTML = `
-    <div class="cm-hero">
-      <div class="cm-hero-num">
-        <b>${esc(fmtTokensRu(u.currentContext))}</b>
-        <span class="cm-hero-cap">/ ${esc(fmtTokensRu(s.window))}</span>
-      </div>
-      <span class="t-chip num" ${meta.pctStyle}>${u.pct}%</span>
-    </div>
-
-    <div class="cm-progress-wrap">
-      <div class="cm-progress">
-        <i class="${meta.barClass}" style="width: ${pctWidth}%;"></i>
-      </div>
-      <div class="cm-marker" style="left: ${warnPct}%;" title="Предупреждение с ${warnPct}% лимита"></div>
-    </div>
-
-    <div class="t-pocket">
-      <div class="cm-status-row">
-        <span class="cm-status-text">${esc(meta.text)}</span>
-        <span class="${meta.chipClass} cm-status-chip"><span class="${meta.chipDot}"></span>${esc(meta.chipLabel)}</span>
-      </div>
-    </div>
-  `;
+  renderHero(u, s);
 
   statsCardEl.hidden = false;
   const statsKey = `${u.turnsCount}|${u.cacheReadTokens}|${u.inputTokens}|${u.outputTokens}|${u.totalCacheRead}`;
   if (statsKey !== lastStatsKey) {
     lastStatsKey = statsKey;
+    if (tooltipHideTimer) {
+      clearTimeout(tooltipHideTimer);
+      tooltipHideTimer = null;
+    }
     statsCardEl.innerHTML = `
-    <div class="cm-section-head">
-      <h3 class="cm-section-title">Расход <b>токенов</b></h3>
-      <span class="t-chip s22 num">${esc(formatSteps(u.turnsCount))}</span>
-    </div>
+      <div class="cm-section-head">
+        <h3 class="cm-section-title">Расход <b>токенов</b></h3>
+        <span class="t-chip s22 num">${esc(formatSteps(u.turnsCount))}</span>
+      </div>
 
-    <div class="cm-grid-wrap">
-      <div id="statsTooltip" class="cm-grid-tooltip" role="tooltip" aria-hidden="true"></div>
-      <div class="cm-grid">
-        <div class="t-tile cm-tile" tabindex="0" data-tip="История переписки, которую модель перечитала из кэша на последнем шаге">
-          <div class="cm-tile-head">
-            <span class="cm-tile-label">Из кэша</span>
-            <span class="cm-help-dot" aria-hidden="true">?</span>
+      <div class="cm-grid-wrap">
+        <div id="statsTooltip" class="cm-grid-tooltip" role="tooltip" aria-hidden="true"></div>
+        <div class="cm-grid">
+          <div class="t-tile cm-tile" tabindex="0" data-tip="История переписки, которую модель перечитала из кэша на последнем шаге">
+            <div class="cm-tile-head">
+              <span class="cm-tile-label">Из кэша</span>
+              <span class="cm-help-dot" aria-hidden="true">?</span>
+            </div>
+            <span class="cm-tile-val">${esc(fmtStepToken(u.cacheReadTokens))}</span>
           </div>
-          <span class="cm-tile-val">${esc(fmtStepToken(u.cacheReadTokens))}</span>
-        </div>
 
-        <div class="t-tile cm-tile" tabindex="0" data-tip="Свежие данные на последнем шаге: сообщение, файлы и ответы инструментов">
-          <div class="cm-tile-head">
-            <span class="cm-tile-label">Новое за шаг</span>
-            <span class="cm-help-dot" aria-hidden="true">?</span>
+          <div class="t-tile cm-tile" tabindex="0" data-tip="Свежие данные на последнем шаге: сообщение, файлы и ответы инструментов">
+            <div class="cm-tile-head">
+              <span class="cm-tile-label">Новое за шаг</span>
+              <span class="cm-help-dot" aria-hidden="true">?</span>
+            </div>
+            <span class="cm-tile-val">${esc(fmtStepToken(u.inputTokens))}</span>
           </div>
-          <span class="cm-tile-val">${esc(fmtStepToken(u.inputTokens))}</span>
-        </div>
 
-        <div class="t-tile cm-tile" tabindex="0" data-tip="Токены, которые модель сгенерировала в последнем ответе">
-          <div class="cm-tile-head">
-            <span class="cm-tile-label">Ответ модели</span>
-            <span class="cm-help-dot" aria-hidden="true">?</span>
+          <div class="t-tile cm-tile" tabindex="0" data-tip="Токены, которые модель сгенерировала в последнем ответе">
+            <div class="cm-tile-head">
+              <span class="cm-tile-label">Ответ модели</span>
+              <span class="cm-help-dot" aria-hidden="true">?</span>
+            </div>
+            <span class="cm-tile-val">${esc(fmtStepToken(u.outputTokens))}</span>
           </div>
-          <span class="cm-tile-val">${esc(fmtStepToken(u.outputTokens))}</span>
-        </div>
 
-        <div class="t-tile cm-tile" tabindex="0" data-tip="Всего прочитано из кэша за сессию: ${esc(fmtNum(u.totalCacheRead))} ${plural(u.totalCacheRead, 'токен', 'токена', 'токенов')}">
-          <div class="cm-tile-head">
-            <span class="cm-tile-label">Кэш за сессию</span>
-            <span class="cm-help-dot" aria-hidden="true">?</span>
+          <div class="t-tile cm-tile" tabindex="0" data-tip="Всего прочитано из кэша за сессию: ${esc(fmtNum(u.totalCacheRead))} ${plural(u.totalCacheRead, 'токен', 'токена', 'токенов')}">
+            <div class="cm-tile-head">
+              <span class="cm-tile-label">Кэш за сессию</span>
+              <span class="cm-help-dot" aria-hidden="true">?</span>
+            </div>
+            <span class="cm-tile-val">${esc(fmtTokensRu(u.totalCacheRead))}</span>
           </div>
-          <span class="cm-tile-val">${esc(fmtTokensRu(u.totalCacheRead))}</span>
         </div>
       </div>
-    </div>
-  `;
+    `;
     bindStatsTooltips();
   }
 
-  const presets = [
-    { k: 150, label: '150 тыс.' },
-    { k: 250, label: '250 тыс.' },
-    { k: 400, label: '400 тыс.' },
-    { k: 1000, label: '1 млн' },
-  ];
-  const segHtml = presets
-    .map((p) => {
-      const active = windowK === p.k;
-      return `<button type="button" data-window-k="${p.k}" aria-pressed="${active}">${p.label}</button>`;
-    })
-    .join('');
-
   const compactPrimary = u.phase === 'warn' || u.phase === 'over_limit';
-  const compactBtnClass = compactPrimary ? 't-btn p cm-primary-action' : 't-btn cm-primary-action';
+  const controlsKey = `${windowK}|${warnPct}|${compactPrimary}|${canSendMessage}`;
+  controlsCardEl.hidden = false;
 
-  if (!customInputFocused) {
-    controlsCardEl.hidden = false;
+  if (!customInputFocused && controlsKey !== lastControlsKey) {
+    lastControlsKey = controlsKey;
+    const presets = [
+      { k: 150, label: '150 тыс.' },
+      { k: 250, label: '250 тыс.' },
+      { k: 400, label: '400 тыс.' },
+      { k: 1000, label: '1 млн' },
+    ];
+    const segHtml = presets
+      .map((p) => {
+        const active = windowK === p.k;
+        return `<button type="button" data-window-k="${p.k}" aria-pressed="${active}">${p.label}</button>`;
+      })
+      .join('');
+    const compactBtnClass = compactPrimary ? 't-btn p cm-primary-action' : 't-btn cm-primary-action';
+
     controlsCardEl.innerHTML = `
       <div class="cm-section-head">
         <h3 class="cm-section-title">Лимит <b>контекста</b></h3>
@@ -298,7 +358,7 @@ function renderSnapshot(snap) {
       </div>
 
       <div class="cm-actions">
-        <button id="compactBtn" class="${compactBtnClass}" type="button">
+        <button id="compactBtn" class="${compactBtnClass}" type="button" ${compactInFlight ? 'disabled' : ''}>
           <i data-icon="send" data-size="15"></i>
           <span>Сжать контекст</span>
         </button>
@@ -321,12 +381,13 @@ function renderSnapshot(snap) {
     if (customInput) {
       const commitCustom = () => {
         const k = Number(customInput.value);
+        const currentWindow = latestSnapshot?.settings?.window ?? s.window;
         if (Number.isFinite(k) && k >= 20 && k <= 2000) {
-          if (Math.round(k * 1000) !== s.window) {
+          if (Math.round(k * 1000) !== currentWindow) {
             updateLimit(Math.round(k * 1000));
           }
         } else {
-          customInput.value = String(windowK);
+          customInput.value = String(Math.round(currentWindow / 1000));
           notify('Укажи лимит от 20 до 2 000 тыс.', 'alert');
         }
       };
@@ -335,7 +396,6 @@ function renderSnapshot(snap) {
         customInputFocused = false;
         commitCustom();
       });
-      customInput.addEventListener('change', commitCustom);
       customInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
           e.preventDefault();
@@ -347,7 +407,9 @@ function renderSnapshot(snap) {
     const compactBtn = document.getElementById('compactBtn');
     if (compactBtn) {
       compactBtn.addEventListener('click', async () => {
+        if (compactInFlight) return;
         if (canSendMessage) {
+          compactInFlight = true;
           compactBtn.disabled = true;
           try {
             const res = await app.sendMessage({
@@ -361,7 +423,9 @@ function renderSnapshot(snap) {
             }
           } catch {
           } finally {
-            compactBtn.disabled = false;
+            compactInFlight = false;
+            const liveBtn = document.getElementById('compactBtn');
+            if (liveBtn) liveBtn.disabled = false;
           }
         }
         const copied = await copyText('/compact');
@@ -431,8 +495,12 @@ function showRefreshDone() {
 }
 
 async function refreshSnapshot(manual = false) {
-  if (inFlight) return;
+  if (inFlight) {
+    if (manual) pendingManualRefresh = true;
+    return;
+  }
   inFlight = true;
+  const seq = ++requestSeq;
   const startedAt = Date.now();
   let ok = false;
   if (manual) {
@@ -449,10 +517,10 @@ async function refreshSnapshot(manual = false) {
   try {
     const result = await app.callServerTool({
       name: 'get_context_snapshot',
-      arguments: {},
+      arguments: pinnedConversationId ? { conversationId: pinnedConversationId } : {},
     });
     if (result?.structuredContent) {
-      renderSnapshot(result.structuredContent);
+      renderSnapshot(result.structuredContent, seq);
       ok = true;
     }
   } catch {
@@ -469,22 +537,31 @@ async function refreshSnapshot(manual = false) {
       if (ok) showRefreshDone();
     }
     inFlight = false;
+    if (pendingManualRefresh) {
+      pendingManualRefresh = false;
+      refreshSnapshot(true);
+    }
   }
 }
 
 async function updateLimit(windowTokens) {
   const projectKey = latestSnapshot?.session?.projectKey || '';
+  const projectKeys = Array.isArray(latestSnapshot?.session?.projectKeys) ? latestSnapshot.session.projectKeys : [];
+  const seq = ++requestSeq;
   try {
     const result = await app.callServerTool({
       name: 'set_limit',
       arguments: {
         window: windowTokens,
+        ...(pinnedConversationId ? { conversationId: pinnedConversationId } : {}),
         ...(projectKey ? { projectKey } : {}),
+        ...(projectKeys.length > 0 ? { projectKeys } : {}),
       },
     });
     if (result?.structuredContent) {
       customInputFocused = false;
-      renderSnapshot(result.structuredContent);
+      lastControlsKey = '';
+      renderSnapshot(result.structuredContent, seq);
       notify(`Лимит сохранён: ${fmtTokensRu(windowTokens)}`, 'check');
     }
   } catch {
@@ -511,7 +588,7 @@ refreshBtnEl.addEventListener('click', () => refreshSnapshot(true));
 app.ontoolinput = () => {};
 app.ontoolresult = (result) => {
   if (result?.structuredContent) {
-    renderSnapshot(result.structuredContent);
+    renderSnapshot(result.structuredContent, ++requestSeq);
   }
 };
 app.onhostcontextchanged = (ctx) => {

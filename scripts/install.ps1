@@ -17,17 +17,12 @@ Require-Node
 
 New-Item -ItemType Directory -Force -Path (Split-Path $PluginDir) | Out-Null
 
-if (Get-Command git -ErrorAction SilentlyContinue) {
-  if (Test-Path (Join-Path $PluginDir ".git")) {
-    Write-Host "Обновляю context-monitor..."
-    git -C $PluginDir pull --ff-only
-  } else {
-    if (Test-Path $PluginDir) {
-      Remove-Item $PluginDir -Recurse -Force
-    }
-    Write-Host "Устанавливаю context-monitor из GitHub..."
-    git clone --depth 1 "https://github.com/$Repo.git" $PluginDir
-  }
+if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $PluginDir ".git"))) {
+  Write-Host "Обновляю context-monitor..."
+  git -C $PluginDir pull --ff-only
+} elseif ((Get-Command git -ErrorAction SilentlyContinue) -and (-not (Test-Path $PluginDir))) {
+  Write-Host "Устанавливаю context-monitor из GitHub..."
+  git clone --depth 1 "https://github.com/$Repo.git" $PluginDir
 } else {
   $zipPath = Join-Path $env:TEMP "context-monitor-main.zip"
   $extractDir = Join-Path $env:TEMP "context-monitor-extract"
@@ -37,8 +32,10 @@ if (Get-Command git -ErrorAction SilentlyContinue) {
     if (Test-Path $extractDir) { Remove-Item $extractDir -Recurse -Force }
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
     $src = Join-Path $extractDir "context-monitor-main"
-    if (Test-Path $PluginDir) { Remove-Item $PluginDir -Recurse -Force }
-    Move-Item $src $PluginDir
+    New-Item -ItemType Directory -Force -Path "$PluginDir\assets", "$PluginDir\dist" | Out-Null
+    Copy-Item "$src\plugin.json", "$src\mcp_config.json", "$src\hooks.json", "$src\README.md", "$src\LICENSE", "$src\SECURITY.md" "$PluginDir\" -Force
+    Copy-Item "$src\assets\logo.svg" "$PluginDir\assets\" -Force
+    Copy-Item "$src\dist\app.html", "$src\dist\server.mjs", "$src\dist\hook.mjs" "$PluginDir\dist\" -Force
   } finally {
     Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
     Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import {
   closeSync,
   existsSync,
@@ -20,9 +21,21 @@ export const MIN_WINDOW = 20000;
 export const MAX_WINDOW = 2000000;
 
 const VALID_ID_RE = /^[A-Za-z0-9_-]{4,128}$/;
+const MAX_PROJECT_KEY_LEN = 256;
+const MAX_STORED_PROJECTS = 200;
+const SESSION_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+
+const transcriptParseCache = new Map();
+const subagentHeaderCache = new Map();
 
 export function isValidConversationId(id) {
   return typeof id === 'string' && VALID_ID_RE.test(id);
+}
+
+export function isLoopbackAddress(addr) {
+  if (typeof addr !== 'string' || !addr.trim()) return false;
+  const trimmed = addr.trim();
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i.test(trimmed);
 }
 
 export function resolveDataDir(argv = process.argv, env = process.env) {
@@ -47,16 +60,36 @@ export function settingsPath(dataDir = resolveDataDir()) {
   return join(dataDir, 'settings.json');
 }
 
-export function activeSessionsPath(dataDir = resolveDataDir()) {
-  return join(dataDir, 'active-sessions.json');
+export function hookSessionsDir(dataDir = resolveDataDir()) {
+  return join(dataDir, 'sessions');
+}
+
+function sleepSync(ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {}
 }
 
 export function writeAtomic(filePath, content) {
   mkdirSync(dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const suffix = randomBytes(4).toString('hex');
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${suffix}.tmp`;
   try {
     writeFileSync(tmp, content, 'utf8');
-    renameSync(tmp, filePath);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        renameSync(tmp, filePath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (err?.code === 'EPERM' || err?.code === 'EBUSY' || err?.code === 'EACCES') {
+          sleepSync(15 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   } catch (err) {
     rmSync(tmp, { force: true });
     throw err;
@@ -65,7 +98,10 @@ export function writeAtomic(filePath, content) {
 
 export function normalizeProjectKey(rawKey) {
   if (!rawKey || typeof rawKey !== 'string') return '';
-  return rawKey.trim().replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
+  const cleaned = rawKey.trim().replaceAll('\\', '/').replace(/\/+$/, '').toLowerCase();
+  if (!cleaned || cleaned.length > MAX_PROJECT_KEY_LEN) return '';
+  if (cleaned === '__proto__' || cleaned === 'constructor' || cleaned === 'prototype') return '';
+  return cleaned;
 }
 
 export function projectNameFromPath(rawPath) {
@@ -82,20 +118,46 @@ function clampWindow(value, fallback = DEFAULT_WINDOW) {
   return Math.round(num);
 }
 
-export function readMonitorSettings(dataDir = resolveDataDir(), projectKey = '') {
-  const normalizedKey = normalizeProjectKey(projectKey);
+function safeByProjectMap(rawMap) {
+  const map = Object.create(null);
+  if (!rawMap || typeof rawMap !== 'object') return map;
+  for (const key of Object.keys(rawMap)) {
+    const normalized = normalizeProjectKey(key);
+    if (!normalized) continue;
+    const entry = rawMap[key];
+    if (entry && typeof entry === 'object' && Number.isFinite(Number(entry.window))) {
+      map[normalized] = {
+        window: clampWindow(entry.window, DEFAULT_WINDOW),
+        updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : '',
+      };
+    }
+  }
+  return map;
+}
+
+export function readMonitorSettings(dataDir = resolveDataDir(), projectKeys = []) {
+  const keys = (Array.isArray(projectKeys) ? projectKeys : [projectKeys])
+    .map((k) => normalizeProjectKey(k))
+    .filter(Boolean);
+
   try {
     const raw = JSON.parse(readFileSync(settingsPath(dataDir), 'utf8'));
     const defaultWindow = clampWindow(raw.defaultWindow ?? raw.window, DEFAULT_WINDOW);
-    const byProject = raw.byProject && typeof raw.byProject === 'object' ? raw.byProject : {};
-    const projectEntry = normalizedKey ? byProject[normalizedKey] : null;
-    const window = clampWindow(projectEntry?.window, defaultWindow);
+    const byProject = safeByProjectMap(raw.byProject);
+    let matchedEntry = null;
+    for (const k of keys) {
+      if (Object.hasOwn(byProject, k)) {
+        matchedEntry = byProject[k];
+        break;
+      }
+    }
+    const window = clampWindow(matchedEntry?.window, defaultWindow);
     return {
       window,
       defaultWindow,
       warnAt: Math.round(window * WARN_RATIO),
       warnRatio: WARN_RATIO,
-      projectScoped: Boolean(normalizedKey && projectEntry?.window),
+      projectScoped: Boolean(matchedEntry),
     };
   } catch {
     return {
@@ -110,80 +172,154 @@ export function readMonitorSettings(dataDir = resolveDataDir(), projectKey = '')
 
 export function writeMonitorSettings(next, dataDir = resolveDataDir()) {
   const file = settingsPath(dataDir);
-  let raw = { defaultWindow: DEFAULT_WINDOW, byProject: {} };
+  let defaultWindow = DEFAULT_WINDOW;
+  let byProject = Object.create(null);
   try {
     const parsed = JSON.parse(readFileSync(file, 'utf8'));
-    raw = {
-      defaultWindow: clampWindow(parsed.defaultWindow ?? parsed.window, DEFAULT_WINDOW),
-      byProject: parsed.byProject && typeof parsed.byProject === 'object' ? { ...parsed.byProject } : {},
-    };
+    defaultWindow = clampWindow(parsed.defaultWindow ?? parsed.window, DEFAULT_WINDOW);
+    byProject = safeByProjectMap(parsed.byProject);
   } catch {}
 
-  const window = clampWindow(next?.window, raw.defaultWindow);
-  const projectKey = normalizeProjectKey(next?.projectKey || '');
+  const window = clampWindow(next?.window, defaultWindow);
+  const rawKeys = [
+    ...(Array.isArray(next?.projectKeys) ? next.projectKeys : []),
+    next?.projectKey || '',
+  ];
+  const keys = [...new Set(rawKeys.map((k) => normalizeProjectKey(k)).filter(Boolean))];
+  const nowIso = new Date().toISOString();
 
-  if (projectKey) {
-    raw.byProject[projectKey] = { window, updatedAt: new Date().toISOString() };
+  if (keys.length > 0) {
+    for (const k of keys) {
+      byProject[k] = { window, updatedAt: nowIso };
+    }
+    const allKeys = Object.keys(byProject);
+    if (allKeys.length > MAX_STORED_PROJECTS) {
+      allKeys
+        .sort((a, b) => (Date.parse(byProject[b]?.updatedAt || '') || 0) - (Date.parse(byProject[a]?.updatedAt || '') || 0))
+        .slice(MAX_STORED_PROJECTS)
+        .forEach((k) => {
+          delete byProject[k];
+        });
+    }
   } else {
-    raw.defaultWindow = window;
+    defaultWindow = window;
   }
 
-  writeAtomic(file, JSON.stringify(raw, null, 2));
-  return readMonitorSettings(dataDir, projectKey);
+  writeAtomic(file, JSON.stringify({ defaultWindow, byProject }, null, 2));
+  return readMonitorSettings(dataDir, keys);
 }
 
-export function readActiveSessionsState(dataDir = resolveDataDir()) {
+export function isSubagentTranscript(transcriptPath) {
+  if (!transcriptPath || !existsSync(transcriptPath)) return false;
+  let stat;
   try {
-    const raw = JSON.parse(readFileSync(activeSessionsPath(dataDir), 'utf8'));
-    if (!raw || typeof raw !== 'object') return { activeConversationId: '', byConversation: {} };
-    const byConversation = raw.byConversation && typeof raw.byConversation === 'object' ? raw.byConversation : {};
-    return {
-      activeConversationId: isValidConversationId(raw.activeConversationId) ? raw.activeConversationId : '',
-      updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : '',
-      updatedMs: Date.parse(raw.updatedAt || '') || 0,
-      byConversation,
-    };
+    stat = statSync(transcriptPath);
   } catch {
-    return { activeConversationId: '', updatedAt: '', updatedMs: 0, byConversation: {} };
+    return false;
   }
+  const cached = subagentHeaderCache.get(transcriptPath);
+  if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    return cached.isSubagent;
+  }
+
+  let fd;
+  let isSubagent = false;
+  try {
+    fd = openSync(transcriptPath, 'r');
+    const len = Math.min(stat.size, 2048);
+    if (len > 0) {
+      const buf = Buffer.allocUnsafe(len);
+      const bytesRead = readSync(fd, buf, 0, len, 0);
+      const firstLine = buf.toString('utf8', 0, bytesRead).split('\n')[0]?.trim() || '';
+      if (firstLine) {
+        try {
+          const entry = JSON.parse(firstLine);
+          if (entry.type === 'SYSTEM_MESSAGE' || entry.source === 'SYSTEM') {
+            isSubagent = true;
+          }
+        } catch {
+          if (firstLine.includes('"source":"SYSTEM"') || firstLine.includes('"type":"SYSTEM_MESSAGE"')) {
+            isSubagent = true;
+          }
+        }
+      }
+    }
+  } catch {
+    isSubagent = false;
+  } finally {
+    if (fd !== undefined) {
+      try { closeSync(fd); } catch {}
+    }
+  }
+
+  subagentHeaderCache.set(transcriptPath, { size: stat.size, mtimeMs: stat.mtimeMs, isSubagent });
+  if (subagentHeaderCache.size > 300) {
+    const firstKey = subagentHeaderCache.keys().next().value;
+    subagentHeaderCache.delete(firstKey);
+  }
+  return isSubagent;
 }
 
 export function recordHookSession(info, dataDir = resolveDataDir()) {
   if (!isValidConversationId(info?.conversationId)) return null;
-  const current = readActiveSessionsState(dataDir);
+  if (info.isSubagent || info.parentConversationId) return null;
+  if (info.transcriptPath && isSubagentTranscript(info.transcriptPath)) return null;
+
   const nowIso = new Date().toISOString();
   const cwd = typeof info.cwd === 'string' ? info.cwd : '';
   const workspace = Array.isArray(info.workspacePaths) && info.workspacePaths[0] ? String(info.workspacePaths[0]) : cwd;
-  const projectKey = normalizeProjectKey(info.projectKey || workspace);
+  const workspaceKey = normalizeProjectKey(workspace ? `path:${workspace}` : '');
   const projectName = info.projectName || projectNameFromPath(workspace) || '';
 
   const entry = {
     conversationId: info.conversationId,
-    projectKey,
+    workspaceKey,
     projectName,
     cwd,
     event: typeof info.event === 'string' ? info.event : '',
     updatedAt: nowIso,
   };
 
-  const nextMap = { ...current.byConversation, [info.conversationId]: entry };
-  const keys = Object.keys(nextMap);
-  if (keys.length > 40) {
-    keys
-      .sort((a, b) => (Date.parse(nextMap[b]?.updatedAt || '') || 0) - (Date.parse(nextMap[a]?.updatedAt || '') || 0))
-      .slice(40)
-      .forEach((k) => {
-        delete nextMap[k];
-      });
-  }
+  const sessionFile = join(hookSessionsDir(dataDir), `${info.conversationId}.json`);
+  writeAtomic(sessionFile, JSON.stringify(entry));
+  return entry;
+}
 
-  const payload = {
-    activeConversationId: info.conversationId,
-    updatedAt: nowIso,
-    byConversation: nextMap,
-  };
-  writeAtomic(activeSessionsPath(dataDir), JSON.stringify(payload, null, 2));
-  return payload;
+export function readHookSessionsMap(dataDir = resolveDataDir()) {
+  const dir = hookSessionsDir(dataDir);
+  const map = new Map();
+  if (!existsSync(dir)) return map;
+  let files = [];
+  try {
+    files = readdirSync(dir);
+  } catch {
+    return map;
+  }
+  const now = Date.now();
+  for (const name of files) {
+    if (!name.endsWith('.json')) continue;
+    const id = name.slice(0, -5);
+    if (!isValidConversationId(id)) continue;
+    const full = join(dir, name);
+    try {
+      const raw = JSON.parse(readFileSync(full, 'utf8'));
+      const updatedMs = Date.parse(raw?.updatedAt || '') || 0;
+      if (updatedMs > 0 && now - updatedMs > SESSION_STATE_TTL_MS) {
+        rmSync(full, { force: true });
+        continue;
+      }
+      map.set(id, {
+        conversationId: id,
+        workspaceKey: normalizeProjectKey(raw?.workspaceKey || ''),
+        projectName: typeof raw?.projectName === 'string' ? raw.projectName : '',
+        cwd: typeof raw?.cwd === 'string' ? raw.cwd : '',
+        event: typeof raw?.event === 'string' ? raw.event : '',
+        updatedAt: typeof raw?.updatedAt === 'string' ? raw.updatedAt : '',
+        updatedMs,
+      });
+    } catch {}
+  }
+  return map;
 }
 
 export function defaultBrainDirs(env = process.env) {
@@ -218,6 +354,33 @@ export function resolveTranscriptPath(conversationId, brainDirs = defaultBrainDi
   return null;
 }
 
+function collectKnownSubagentIds(brainDirs) {
+  const subagents = new Set();
+  for (const dir of brainDirs) {
+    if (!dir || !existsSync(dir)) continue;
+    let entries = [];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || !isValidConversationId(ent.name)) continue;
+      const subDir = resolve(dir, ent.name, '.system_generated', 'subagents');
+      if (!existsSync(subDir)) continue;
+      try {
+        for (const f of readdirSync(subDir)) {
+          if (f.endsWith('.json')) {
+            const subId = f.slice(0, -5);
+            if (isValidConversationId(subId)) subagents.add(subId);
+          }
+        }
+      } catch {}
+    }
+  }
+  return subagents;
+}
+
 function extractUserTitleFromContent(content) {
   if (typeof content !== 'string') return '';
   const match = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(content);
@@ -227,27 +390,32 @@ function extractUserTitleFromContent(content) {
 export function extractTailActivityMs(transcriptPath) {
   let fd;
   try {
-    const size = statSync(transcriptPath).size;
+    const stat = statSync(transcriptPath);
+    const size = stat.size;
     if (size === 0) return 0;
     fd = openSync(transcriptPath, 'r');
-    const len = Math.min(size, 32768);
-    const offset = size - len;
-    const buf = Buffer.allocUnsafe(len);
-    readSync(fd, buf, 0, len, offset);
-    const lines = buf.toString('utf8').split('\n');
-    if (offset > 0) lines.shift();
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      try {
-        const entry = JSON.parse(line);
-        if (entry.created_at) {
-          const ms = Date.parse(entry.created_at);
-          if (Number.isFinite(ms)) return ms;
-        }
-      } catch {}
+    const chunkSizes = [32768, 262144, 1048576];
+    for (const chunkSize of chunkSizes) {
+      const len = Math.min(size, chunkSize);
+      const offset = size - len;
+      const buf = Buffer.allocUnsafe(len);
+      readSync(fd, buf, 0, len, offset);
+      const lines = buf.toString('utf8').split('\n');
+      if (offset > 0) lines.shift();
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        try {
+          const entry = JSON.parse(line);
+          if (entry.created_at) {
+            const ms = Date.parse(entry.created_at);
+            if (Number.isFinite(ms)) return ms;
+          }
+        } catch {}
+      }
+      if (len >= size) break;
     }
-    return 0;
+    return stat.mtimeMs;
   } catch {
     return 0;
   } finally {
@@ -259,6 +427,18 @@ export function extractTailActivityMs(transcriptPath) {
 
 export function parseTranscriptFile(transcriptPath) {
   if (!transcriptPath || !existsSync(transcriptPath)) return null;
+  let stat;
+  try {
+    stat = statSync(transcriptPath);
+  } catch {
+    return null;
+  }
+
+  const cached = transcriptParseCache.get(transcriptPath);
+  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return cached.parsed;
+  }
+
   const raw = readFileSync(transcriptPath, 'utf8');
   const lines = raw.split('\n');
 
@@ -268,8 +448,7 @@ export function parseTranscriptFile(transcriptPath) {
   let totalOutput = 0;
   let turnsCount = 0;
   let lastModel = null;
-  let lastPlannerStep = -1;
-  let lastCheckpointStep = -1;
+  let lastEventKind = null;
   let lastActivityAt = null;
   let lastStepType = null;
   let lastUserInputMs = 0;
@@ -313,14 +492,12 @@ export function parseTranscriptFile(transcriptPath) {
     }
 
     if (entry.type === 'CHECKPOINT') {
-      const stepIdx = entry.step_index ?? turnsCount;
-      const compactedSize = Number.isFinite(entry.output_tokens) && entry.output_tokens > 0 ? entry.output_tokens : 4000;
-      lastCheckpointStep = stepIdx;
+      const compactedSize = Number.isFinite(entry.output_tokens) && entry.output_tokens > 0 ? entry.output_tokens : 0;
+      lastEventKind = 'checkpoint';
       totalInput += entry.input_tokens || 0;
       totalCacheRead += entry.cache_read_tokens || 0;
       totalOutput += entry.output_tokens || 0;
       latest = {
-        step: stepIdx,
         model: lastModel,
         inputTokens: compactedSize,
         cacheReadTokens: 0,
@@ -333,7 +510,6 @@ export function parseTranscriptFile(transcriptPath) {
     }
 
     if (entry.type === 'PLANNER_RESPONSE' && Number.isFinite(entry.input_tokens)) {
-      const stepIdx = entry.step_index ?? turnsCount;
       const inputTokens = Math.max(0, entry.input_tokens || 0);
       const cacheReadTokens = Number.isFinite(entry.cache_read_tokens) ? Math.max(0, entry.cache_read_tokens) : 0;
       const outputTokens = Number.isFinite(entry.output_tokens) ? Math.max(0, entry.output_tokens) : 0;
@@ -341,13 +517,12 @@ export function parseTranscriptFile(transcriptPath) {
       const ts = Date.parse(entry.created_at || '');
       if (Number.isFinite(ts)) lastPlannerMs = ts;
       turnsCount += 1;
-      lastPlannerStep = stepIdx;
+      lastEventKind = 'planner';
       lastModel = entry.model || lastModel;
       totalInput += inputTokens;
       totalCacheRead += cacheReadTokens;
       totalOutput += outputTokens;
       latest = {
-        step: stepIdx,
         model: lastModel,
         inputTokens,
         cacheReadTokens,
@@ -359,10 +534,9 @@ export function parseTranscriptFile(transcriptPath) {
     }
   }
 
-  const isCompacted = lastCheckpointStep > lastPlannerStep;
-  return {
+  const parsed = {
     latest,
-    isCompacted,
+    isCompacted: lastEventKind === 'checkpoint',
     turnsCount,
     firstUserText,
     lastModel,
@@ -371,14 +545,22 @@ export function parseTranscriptFile(transcriptPath) {
     totalOutput,
     lastActivityAt,
     lastStepType,
-    pendingReply: lastUserInputMs > lastPlannerMs && Date.now() - lastUserInputMs < 60000,
+    lastUserInputMs,
+    lastPlannerMs,
   };
+
+  transcriptParseCache.set(transcriptPath, { mtimeMs: stat.mtimeMs, size: stat.size, parsed });
+  if (transcriptParseCache.size > 32) {
+    const firstKey = transcriptParseCache.keys().next().value;
+    transcriptParseCache.delete(firstKey);
+  }
+  return parsed;
 }
 
 export async function fetchConversationMetadata(env = process.env) {
   const addr = env.ANTIGRAVITY_LS_ADDRESS;
   const csrf = env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!addr || !csrf) return new Map();
+  if (!addr || !csrf || !isLoopbackAddress(addr)) return new Map();
   try {
     const res = await fetch(`http://${addr}/product.v1.ConversationService/ListConversations`, {
       method: 'POST',
@@ -395,6 +577,7 @@ export async function fetchConversationMetadata(env = process.env) {
     const map = new Map();
     for (const c of data.conversations || []) {
       if (!isValidConversationId(c.id)) continue;
+      if (c.metadata?.parentConversationId) continue;
       map.set(c.id, {
         title: c.annotations?.title || c.state?.summary || '',
         projectId: c.metadata?.projectId || '',
@@ -408,10 +591,11 @@ export async function fetchConversationMetadata(env = process.env) {
   }
 }
 
-export function discoverSessions(brainDirs = defaultBrainDirs(), metaMap = new Map(), hookState = null) {
+export function discoverSessions(brainDirs = defaultBrainDirs(), metaMap = new Map(), hookMap = new Map()) {
+  const knownSubagents = collectKnownSubagentIds(brainDirs);
   const seen = new Set();
   const list = [];
-  const byConv = hookState?.byConversation || {};
+
   for (const dir of brainDirs) {
     if (!dir || !existsSync(dir)) continue;
     let entries = [];
@@ -422,8 +606,14 @@ export function discoverSessions(brainDirs = defaultBrainDirs(), metaMap = new M
     }
     for (const ent of entries) {
       if (!ent.isDirectory() || seen.has(ent.name) || !isValidConversationId(ent.name)) continue;
+      if (knownSubagents.has(ent.name)) continue;
+
       const transcriptPath = resolve(dir, ent.name, '.system_generated', 'logs', 'transcript.jsonl');
       if (!isPathInsideDir(transcriptPath, dir) || !existsSync(transcriptPath)) continue;
+
+      const meta = metaMap.get(ent.name);
+      if (!meta && isSubagentTranscript(transcriptPath)) continue;
+
       let stat;
       try {
         stat = statSync(transcriptPath);
@@ -431,34 +621,37 @@ export function discoverSessions(brainDirs = defaultBrainDirs(), metaMap = new M
         continue;
       }
       seen.add(ent.name);
-      const meta = metaMap.get(ent.name);
-      const hookEntry = byConv[ent.name] || null;
+
+      const hookEntry = hookMap.get(ent.name) || null;
       const tailMs = extractTailActivityMs(transcriptPath);
       const metaMs = meta?.updateTime ? Date.parse(meta.updateTime) : 0;
-      const hookMs = hookEntry?.updatedAt ? Date.parse(hookEntry.updatedAt) : 0;
+      const hookMs = hookEntry?.updatedMs || 0;
       const activityMs = Math.max(
         tailMs || 0,
         Number.isFinite(metaMs) ? metaMs : 0,
-        Number.isFinite(hookMs) ? hookMs : 0,
+        hookMs,
       ) || stat.mtimeMs;
-      const isHookActive = hookState?.activeConversationId === ent.name;
+
+      const projectIdKey = meta?.projectId ? normalizeProjectKey(`proj:${meta.projectId}`) : '';
+      const workspaceKey = hookEntry?.workspaceKey || '';
+      const projectKeys = [projectIdKey, workspaceKey].filter(Boolean);
 
       list.push({
         id: ent.name,
         transcriptPath,
         activityMs,
         title: meta?.title || '',
-        projectId: meta?.projectId || '',
-        projectKey: normalizeProjectKey(meta?.projectId || hookEntry?.projectKey || ''),
+        projectKey: projectKeys[0] || '',
+        projectKeys,
         projectName: hookEntry?.projectName || '',
         runState: meta?.runState || '',
         updateTime: meta?.updateTime || new Date(activityMs).toISOString(),
         hookEvent: hookEntry?.event || '',
-        hookMs: Number.isFinite(hookMs) ? hookMs : 0,
-        isHookActive,
+        hookMs,
       });
     }
   }
+
   list.sort((a, b) => {
     const aRun = a.runState === 'RUN_STATE_RUNNING' ? 1 : 0;
     const bRun = b.runState === 'RUN_STATE_RUNNING' ? 1 : 0;
@@ -485,15 +678,38 @@ export async function getContextSnapshot(options = {}) {
     updateInfo = null,
   } = options;
 
-  const hookState = readActiveSessionsState(dataDir);
+  const hookMap = readHookSessionsMap(dataDir);
   const metaMap = includeMetadata ? await fetchConversationMetadata() : new Map();
-  const sessions = discoverSessions(brainDirs, metaMap, hookState);
-
   const requestedId = isValidConversationId(conversationId) ? conversationId : '';
-  const selected =
-    (requestedId && sessions.find((s) => s.id === requestedId)) ||
-    sessions[0] ||
-    null;
+
+  let selected = null;
+  if (requestedId) {
+    const directPath = resolveTranscriptPath(requestedId, brainDirs);
+    if (directPath) {
+      const meta = metaMap.get(requestedId);
+      const hookEntry = hookMap.get(requestedId) || null;
+      const projectIdKey = meta?.projectId ? normalizeProjectKey(`proj:${meta.projectId}`) : '';
+      const workspaceKey = hookEntry?.workspaceKey || '';
+      const projectKeys = [projectIdKey, workspaceKey].filter(Boolean);
+      selected = {
+        id: requestedId,
+        transcriptPath: directPath,
+        title: meta?.title || '',
+        projectKey: projectKeys[0] || '',
+        projectKeys,
+        projectName: hookEntry?.projectName || '',
+        runState: meta?.runState || '',
+        updateTime: meta?.updateTime || '',
+        hookEvent: hookEntry?.event || '',
+        hookMs: hookEntry?.updatedMs || 0,
+      };
+    }
+  }
+
+  if (!selected) {
+    const sessions = discoverSessions(brainDirs, metaMap, hookMap);
+    selected = sessions[0] || null;
+  }
 
   if (!selected) {
     const settings = readMonitorSettings(dataDir, explicitProjectKey);
@@ -507,8 +723,11 @@ export async function getContextSnapshot(options = {}) {
     };
   }
 
-  const resolvedProjectKey = normalizeProjectKey(explicitProjectKey || selected.projectKey || '');
-  const settings = readMonitorSettings(dataDir, resolvedProjectKey);
+  const lookupKeys = [
+    ...selected.projectKeys,
+    ...(explicitProjectKey ? [explicitProjectKey] : []),
+  ].filter(Boolean);
+  const settings = readMonitorSettings(dataDir, lookupKeys);
   const parsed = parseTranscriptFile(selected.transcriptPath);
   const latest = parsed?.latest || null;
   const currentContext = latest ? latest.totalContext : 0;
@@ -526,10 +745,12 @@ export async function getContextSnapshot(options = {}) {
   const hookRunning =
     (selected.hookEvent === 'pre-invocation' || selected.hookEvent === 'post-invocation') &&
     now - selected.hookMs < 45000;
+  const pendingReply =
+    parsed && parsed.lastUserInputMs > parsed.lastPlannerMs && now - parsed.lastUserInputMs < 60000;
   const isRunning =
     selected.runState === 'RUN_STATE_RUNNING' ||
     hookRunning ||
-    Boolean(parsed?.pendingReply);
+    Boolean(pendingReply);
 
   return {
     ok: true,
@@ -537,7 +758,8 @@ export async function getContextSnapshot(options = {}) {
     session: {
       id: selected.id,
       title: selected.title || parsed?.firstUserText || 'Текущая сессия',
-      projectKey: resolvedProjectKey,
+      projectKey: lookupKeys[0] || '',
+      projectKeys: lookupKeys,
       projectName: selected.projectName || '',
       runState: isRunning ? 'RUN_STATE_RUNNING' : selected.runState || 'RUN_STATE_IDLE',
       isRunning,

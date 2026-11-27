@@ -24,18 +24,27 @@ const currentDir = dirname(fileURLToPath(import.meta.url));
 const APP_URI = 'ui://context-monitor/app.html';
 const DATA_DIR = resolveDataDir();
 const VERSION = typeof __PLUGIN_VERSION__ === 'string' ? __PLUGIN_VERSION__ : '1.0.0';
+const UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const UPDATE_RETRY_INTERVAL_MS = 15 * 60 * 1000;
 
 let cachedUpdate = null;
-let updatePromise = null;
+let updateInFlight = false;
+let lastUpdateAttemptMs = 0;
 
 function getUpdateStatusNonBlocking() {
-  if (!updatePromise) {
-    updatePromise = checkForUpdates({ currentVersion: VERSION, dataDir: DATA_DIR })
+  const now = Date.now();
+  const ttl = cachedUpdate?.checked ? UPDATE_CHECK_INTERVAL_MS : UPDATE_RETRY_INTERVAL_MS;
+  if (!updateInFlight && now - lastUpdateAttemptMs >= ttl) {
+    updateInFlight = true;
+    lastUpdateAttemptMs = now;
+    checkForUpdates({ currentVersion: VERSION, dataDir: DATA_DIR })
       .then((res) => {
         cachedUpdate = res;
-        return res;
       })
-      .catch(() => cachedUpdate);
+      .catch(() => {})
+      .finally(() => {
+        updateInFlight = false;
+      });
   }
   return cachedUpdate;
 }
@@ -46,17 +55,20 @@ function extractContextIds(args, extra) {
     args?.conversationId ||
     meta['com.google.antigravity/conversationId'] ||
     meta.conversationId ||
-    process.env.ANTIGRAVITY_CONVERSATION_ID ||
+    meta.conversation_id ||
     '';
   const projectKey =
     args?.projectKey ||
     meta['com.google.antigravity/projectId'] ||
     meta.projectId ||
-    process.env.ANTIGRAVITY_PROJECT_ID ||
     '';
+  const projectKeys = Array.isArray(args?.projectKeys)
+    ? args.projectKeys.filter((k) => typeof k === 'string')
+    : [];
   return {
     conversationId: isValidConversationId(candidateId) ? candidateId : '',
     projectKey: typeof projectKey === 'string' ? projectKey : '',
+    projectKeys,
   };
 }
 
@@ -71,11 +83,6 @@ function summarizeSnapshot(snap) {
     `Из кэша: ${fmtNum(u.cacheReadTokens)}, новое за шаг: ${fmtNum(u.inputTokens)}, ответ модели: ${fmtNum(u.outputTokens)}`,
     `Кэш за сессию: ${fmtTokensRu(u.totalCacheRead)}`,
   ].join('\n');
-}
-
-function resolveAppHtmlPath() {
-  if (process.env.CONTEXT_MONITOR_HTML) return process.env.CONTEXT_MONITOR_HTML;
-  return join(currentDir, 'app.html');
 }
 
 const server = new McpServer({
@@ -97,7 +104,7 @@ registerAppResource(
     },
   },
   async () => {
-    const html = readFileSync(resolveAppHtmlPath(), 'utf8');
+    const html = readFileSync(join(currentDir, 'app.html'), 'utf8');
     return {
       contents: [
         {
@@ -186,6 +193,7 @@ server.registerTool(
     inputSchema: {
       window: z.number().min(MIN_WINDOW).max(MAX_WINDOW),
       projectKey: z.string().optional(),
+      projectKeys: z.array(z.string()).max(4).optional(),
       conversationId: z.string().optional(),
     },
     _meta: {
@@ -195,8 +203,8 @@ server.registerTool(
     },
   },
   async (args, extra) => {
-    const { conversationId, projectKey } = extractContextIds(args, extra);
-    writeMonitorSettings({ window: args.window, projectKey }, DATA_DIR);
+    const { conversationId, projectKey, projectKeys } = extractContextIds(args, extra);
+    writeMonitorSettings({ window: args.window, projectKey, projectKeys }, DATA_DIR);
     const snap = await getContextSnapshot({
       conversationId,
       projectKey,

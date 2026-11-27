@@ -28822,6 +28822,7 @@ function fmtTokensRu(n) {
 }
 
 // src/transcript-reader.mjs
+import { randomBytes } from "node:crypto";
 import {
   closeSync,
   existsSync,
@@ -28842,8 +28843,18 @@ var WARN_RATIO = 0.85;
 var MIN_WINDOW = 2e4;
 var MAX_WINDOW = 2e6;
 var VALID_ID_RE = /^[A-Za-z0-9_-]{4,128}$/;
+var MAX_PROJECT_KEY_LEN = 256;
+var MAX_STORED_PROJECTS = 200;
+var SESSION_STATE_TTL_MS = 7 * 24 * 60 * 60 * 1e3;
+var transcriptParseCache = /* @__PURE__ */ new Map();
+var subagentHeaderCache = /* @__PURE__ */ new Map();
 function isValidConversationId(id) {
   return typeof id === "string" && VALID_ID_RE.test(id);
+}
+function isLoopbackAddress(addr) {
+  if (typeof addr !== "string" || !addr.trim()) return false;
+  const trimmed = addr.trim();
+  return /^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/i.test(trimmed);
 }
 function resolveDataDir(argv = process.argv, env = process.env) {
   for (let i = 0; i < argv.length; i++) {
@@ -28865,15 +28876,35 @@ function resolveDataDir(argv = process.argv, env = process.env) {
 function settingsPath(dataDir = resolveDataDir()) {
   return join(dataDir, "settings.json");
 }
-function activeSessionsPath(dataDir = resolveDataDir()) {
-  return join(dataDir, "active-sessions.json");
+function hookSessionsDir(dataDir = resolveDataDir()) {
+  return join(dataDir, "sessions");
+}
+function sleepSync(ms) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+  }
 }
 function writeAtomic(filePath, content) {
   mkdirSync(dirname(filePath), { recursive: true });
-  const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  const suffix = randomBytes(4).toString("hex");
+  const tmp = `${filePath}.${process.pid}.${Date.now()}.${suffix}.tmp`;
   try {
     writeFileSync(tmp, content, "utf8");
-    renameSync(tmp, filePath);
+    let lastErr = null;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        renameSync(tmp, filePath);
+        return;
+      } catch (err) {
+        lastErr = err;
+        if (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES") {
+          sleepSync(15 * (attempt + 1));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
   } catch (err) {
     rmSync(tmp, { force: true });
     throw err;
@@ -28881,7 +28912,10 @@ function writeAtomic(filePath, content) {
 }
 function normalizeProjectKey(rawKey) {
   if (!rawKey || typeof rawKey !== "string") return "";
-  return rawKey.trim().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+  const cleaned = rawKey.trim().replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+  if (!cleaned || cleaned.length > MAX_PROJECT_KEY_LEN) return "";
+  if (cleaned === "__proto__" || cleaned === "constructor" || cleaned === "prototype") return "";
+  return cleaned;
 }
 function clampWindow(value, fallback = DEFAULT_WINDOW) {
   const num = Number(value);
@@ -28889,20 +28923,42 @@ function clampWindow(value, fallback = DEFAULT_WINDOW) {
   if (num < MIN_WINDOW || num > MAX_WINDOW) return fallback;
   return Math.round(num);
 }
-function readMonitorSettings(dataDir = resolveDataDir(), projectKey = "") {
-  const normalizedKey = normalizeProjectKey(projectKey);
+function safeByProjectMap(rawMap) {
+  const map2 = /* @__PURE__ */ Object.create(null);
+  if (!rawMap || typeof rawMap !== "object") return map2;
+  for (const key of Object.keys(rawMap)) {
+    const normalized = normalizeProjectKey(key);
+    if (!normalized) continue;
+    const entry = rawMap[key];
+    if (entry && typeof entry === "object" && Number.isFinite(Number(entry.window))) {
+      map2[normalized] = {
+        window: clampWindow(entry.window, DEFAULT_WINDOW),
+        updatedAt: typeof entry.updatedAt === "string" ? entry.updatedAt : ""
+      };
+    }
+  }
+  return map2;
+}
+function readMonitorSettings(dataDir = resolveDataDir(), projectKeys = []) {
+  const keys = (Array.isArray(projectKeys) ? projectKeys : [projectKeys]).map((k2) => normalizeProjectKey(k2)).filter(Boolean);
   try {
     const raw = JSON.parse(readFileSync(settingsPath(dataDir), "utf8"));
     const defaultWindow = clampWindow(raw.defaultWindow ?? raw.window, DEFAULT_WINDOW);
-    const byProject = raw.byProject && typeof raw.byProject === "object" ? raw.byProject : {};
-    const projectEntry = normalizedKey ? byProject[normalizedKey] : null;
-    const window2 = clampWindow(projectEntry?.window, defaultWindow);
+    const byProject = safeByProjectMap(raw.byProject);
+    let matchedEntry = null;
+    for (const k2 of keys) {
+      if (Object.hasOwn(byProject, k2)) {
+        matchedEntry = byProject[k2];
+        break;
+      }
+    }
+    const window2 = clampWindow(matchedEntry?.window, defaultWindow);
     return {
       window: window2,
       defaultWindow,
       warnAt: Math.round(window2 * WARN_RATIO),
       warnRatio: WARN_RATIO,
-      projectScoped: Boolean(normalizedKey && projectEntry?.window)
+      projectScoped: Boolean(matchedEntry)
     };
   } catch {
     return {
@@ -28916,39 +28972,124 @@ function readMonitorSettings(dataDir = resolveDataDir(), projectKey = "") {
 }
 function writeMonitorSettings(next, dataDir = resolveDataDir()) {
   const file2 = settingsPath(dataDir);
-  let raw = { defaultWindow: DEFAULT_WINDOW, byProject: {} };
+  let defaultWindow = DEFAULT_WINDOW;
+  let byProject = /* @__PURE__ */ Object.create(null);
   try {
     const parsed = JSON.parse(readFileSync(file2, "utf8"));
-    raw = {
-      defaultWindow: clampWindow(parsed.defaultWindow ?? parsed.window, DEFAULT_WINDOW),
-      byProject: parsed.byProject && typeof parsed.byProject === "object" ? { ...parsed.byProject } : {}
-    };
+    defaultWindow = clampWindow(parsed.defaultWindow ?? parsed.window, DEFAULT_WINDOW);
+    byProject = safeByProjectMap(parsed.byProject);
   } catch {
   }
-  const window2 = clampWindow(next?.window, raw.defaultWindow);
-  const projectKey = normalizeProjectKey(next?.projectKey || "");
-  if (projectKey) {
-    raw.byProject[projectKey] = { window: window2, updatedAt: (/* @__PURE__ */ new Date()).toISOString() };
+  const window2 = clampWindow(next?.window, defaultWindow);
+  const rawKeys = [
+    ...Array.isArray(next?.projectKeys) ? next.projectKeys : [],
+    next?.projectKey || ""
+  ];
+  const keys = [...new Set(rawKeys.map((k2) => normalizeProjectKey(k2)).filter(Boolean))];
+  const nowIso = (/* @__PURE__ */ new Date()).toISOString();
+  if (keys.length > 0) {
+    for (const k2 of keys) {
+      byProject[k2] = { window: window2, updatedAt: nowIso };
+    }
+    const allKeys = Object.keys(byProject);
+    if (allKeys.length > MAX_STORED_PROJECTS) {
+      allKeys.sort((a, b) => (Date.parse(byProject[b]?.updatedAt || "") || 0) - (Date.parse(byProject[a]?.updatedAt || "") || 0)).slice(MAX_STORED_PROJECTS).forEach((k2) => {
+        delete byProject[k2];
+      });
+    }
   } else {
-    raw.defaultWindow = window2;
+    defaultWindow = window2;
   }
-  writeAtomic(file2, JSON.stringify(raw, null, 2));
-  return readMonitorSettings(dataDir, projectKey);
+  writeAtomic(file2, JSON.stringify({ defaultWindow, byProject }, null, 2));
+  return readMonitorSettings(dataDir, keys);
 }
-function readActiveSessionsState(dataDir = resolveDataDir()) {
+function isSubagentTranscript(transcriptPath) {
+  if (!transcriptPath || !existsSync(transcriptPath)) return false;
+  let stat;
   try {
-    const raw = JSON.parse(readFileSync(activeSessionsPath(dataDir), "utf8"));
-    if (!raw || typeof raw !== "object") return { activeConversationId: "", byConversation: {} };
-    const byConversation = raw.byConversation && typeof raw.byConversation === "object" ? raw.byConversation : {};
-    return {
-      activeConversationId: isValidConversationId(raw.activeConversationId) ? raw.activeConversationId : "",
-      updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : "",
-      updatedMs: Date.parse(raw.updatedAt || "") || 0,
-      byConversation
-    };
+    stat = statSync(transcriptPath);
   } catch {
-    return { activeConversationId: "", updatedAt: "", updatedMs: 0, byConversation: {} };
+    return false;
   }
+  const cached2 = subagentHeaderCache.get(transcriptPath);
+  if (cached2 && cached2.size === stat.size && cached2.mtimeMs === stat.mtimeMs) {
+    return cached2.isSubagent;
+  }
+  let fd;
+  let isSubagent = false;
+  try {
+    fd = openSync(transcriptPath, "r");
+    const len = Math.min(stat.size, 2048);
+    if (len > 0) {
+      const buf = Buffer.allocUnsafe(len);
+      const bytesRead = readSync(fd, buf, 0, len, 0);
+      const firstLine = buf.toString("utf8", 0, bytesRead).split("\n")[0]?.trim() || "";
+      if (firstLine) {
+        try {
+          const entry = JSON.parse(firstLine);
+          if (entry.type === "SYSTEM_MESSAGE" || entry.source === "SYSTEM") {
+            isSubagent = true;
+          }
+        } catch {
+          if (firstLine.includes('"source":"SYSTEM"') || firstLine.includes('"type":"SYSTEM_MESSAGE"')) {
+            isSubagent = true;
+          }
+        }
+      }
+    }
+  } catch {
+    isSubagent = false;
+  } finally {
+    if (fd !== void 0) {
+      try {
+        closeSync(fd);
+      } catch {
+      }
+    }
+  }
+  subagentHeaderCache.set(transcriptPath, { size: stat.size, mtimeMs: stat.mtimeMs, isSubagent });
+  if (subagentHeaderCache.size > 300) {
+    const firstKey = subagentHeaderCache.keys().next().value;
+    subagentHeaderCache.delete(firstKey);
+  }
+  return isSubagent;
+}
+function readHookSessionsMap(dataDir = resolveDataDir()) {
+  const dir = hookSessionsDir(dataDir);
+  const map2 = /* @__PURE__ */ new Map();
+  if (!existsSync(dir)) return map2;
+  let files = [];
+  try {
+    files = readdirSync(dir);
+  } catch {
+    return map2;
+  }
+  const now = Date.now();
+  for (const name of files) {
+    if (!name.endsWith(".json")) continue;
+    const id = name.slice(0, -5);
+    if (!isValidConversationId(id)) continue;
+    const full = join(dir, name);
+    try {
+      const raw = JSON.parse(readFileSync(full, "utf8"));
+      const updatedMs = Date.parse(raw?.updatedAt || "") || 0;
+      if (updatedMs > 0 && now - updatedMs > SESSION_STATE_TTL_MS) {
+        rmSync(full, { force: true });
+        continue;
+      }
+      map2.set(id, {
+        conversationId: id,
+        workspaceKey: normalizeProjectKey(raw?.workspaceKey || ""),
+        projectName: typeof raw?.projectName === "string" ? raw.projectName : "",
+        cwd: typeof raw?.cwd === "string" ? raw.cwd : "",
+        event: typeof raw?.event === "string" ? raw.event : "",
+        updatedAt: typeof raw?.updatedAt === "string" ? raw.updatedAt : "",
+        updatedMs
+      });
+    } catch {
+    }
+  }
+  return map2;
 }
 function defaultBrainDirs(env = process.env) {
   const home = homedir();
@@ -28969,6 +29110,43 @@ function isPathInsideDir(targetPath, baseDir) {
   const rel = relative(resolvedBase, resolvedTarget);
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
+function resolveTranscriptPath(conversationId, brainDirs = defaultBrainDirs()) {
+  if (!isValidConversationId(conversationId)) return null;
+  for (const dir of brainDirs) {
+    if (!dir || !existsSync(dir)) continue;
+    const candidate = resolve(dir, conversationId, ".system_generated", "logs", "transcript.jsonl");
+    if (!isPathInsideDir(candidate, dir)) continue;
+    if (existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+function collectKnownSubagentIds(brainDirs) {
+  const subagents = /* @__PURE__ */ new Set();
+  for (const dir of brainDirs) {
+    if (!dir || !existsSync(dir)) continue;
+    let entries = [];
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory() || !isValidConversationId(ent.name)) continue;
+      const subDir = resolve(dir, ent.name, ".system_generated", "subagents");
+      if (!existsSync(subDir)) continue;
+      try {
+        for (const f2 of readdirSync(subDir)) {
+          if (f2.endsWith(".json")) {
+            const subId = f2.slice(0, -5);
+            if (isValidConversationId(subId)) subagents.add(subId);
+          }
+        }
+      } catch {
+      }
+    }
+  }
+  return subagents;
+}
 function extractUserTitleFromContent(content) {
   if (typeof content !== "string") return "";
   const match = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/.exec(content);
@@ -28977,28 +29155,33 @@ function extractUserTitleFromContent(content) {
 function extractTailActivityMs(transcriptPath) {
   let fd;
   try {
-    const size = statSync(transcriptPath).size;
+    const stat = statSync(transcriptPath);
+    const size = stat.size;
     if (size === 0) return 0;
     fd = openSync(transcriptPath, "r");
-    const len = Math.min(size, 32768);
-    const offset = size - len;
-    const buf = Buffer.allocUnsafe(len);
-    readSync(fd, buf, 0, len, offset);
-    const lines = buf.toString("utf8").split("\n");
-    if (offset > 0) lines.shift();
-    for (let i = lines.length - 1; i >= 0; i--) {
-      const line = lines[i].trim();
-      if (!line) continue;
-      try {
-        const entry = JSON.parse(line);
-        if (entry.created_at) {
-          const ms = Date.parse(entry.created_at);
-          if (Number.isFinite(ms)) return ms;
+    const chunkSizes = [32768, 262144, 1048576];
+    for (const chunkSize of chunkSizes) {
+      const len = Math.min(size, chunkSize);
+      const offset = size - len;
+      const buf = Buffer.allocUnsafe(len);
+      readSync(fd, buf, 0, len, offset);
+      const lines = buf.toString("utf8").split("\n");
+      if (offset > 0) lines.shift();
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        try {
+          const entry = JSON.parse(line);
+          if (entry.created_at) {
+            const ms = Date.parse(entry.created_at);
+            if (Number.isFinite(ms)) return ms;
+          }
+        } catch {
         }
-      } catch {
       }
+      if (len >= size) break;
     }
-    return 0;
+    return stat.mtimeMs;
   } catch {
     return 0;
   } finally {
@@ -29012,6 +29195,16 @@ function extractTailActivityMs(transcriptPath) {
 }
 function parseTranscriptFile(transcriptPath) {
   if (!transcriptPath || !existsSync(transcriptPath)) return null;
+  let stat;
+  try {
+    stat = statSync(transcriptPath);
+  } catch {
+    return null;
+  }
+  const cached2 = transcriptParseCache.get(transcriptPath);
+  if (cached2 && cached2.mtimeMs === stat.mtimeMs && cached2.size === stat.size) {
+    return cached2.parsed;
+  }
   const raw = readFileSync(transcriptPath, "utf8");
   const lines = raw.split("\n");
   let firstUserText = "";
@@ -29020,8 +29213,7 @@ function parseTranscriptFile(transcriptPath) {
   let totalOutput = 0;
   let turnsCount = 0;
   let lastModel = null;
-  let lastPlannerStep = -1;
-  let lastCheckpointStep = -1;
+  let lastEventKind = null;
   let lastActivityAt = null;
   let lastStepType = null;
   let lastUserInputMs = 0;
@@ -29061,14 +29253,12 @@ function parseTranscriptFile(transcriptPath) {
       continue;
     }
     if (entry.type === "CHECKPOINT") {
-      const stepIdx = entry.step_index ?? turnsCount;
-      const compactedSize = Number.isFinite(entry.output_tokens) && entry.output_tokens > 0 ? entry.output_tokens : 4e3;
-      lastCheckpointStep = stepIdx;
+      const compactedSize = Number.isFinite(entry.output_tokens) && entry.output_tokens > 0 ? entry.output_tokens : 0;
+      lastEventKind = "checkpoint";
       totalInput += entry.input_tokens || 0;
       totalCacheRead += entry.cache_read_tokens || 0;
       totalOutput += entry.output_tokens || 0;
       latest = {
-        step: stepIdx,
         model: lastModel,
         inputTokens: compactedSize,
         cacheReadTokens: 0,
@@ -29080,7 +29270,6 @@ function parseTranscriptFile(transcriptPath) {
       continue;
     }
     if (entry.type === "PLANNER_RESPONSE" && Number.isFinite(entry.input_tokens)) {
-      const stepIdx = entry.step_index ?? turnsCount;
       const inputTokens = Math.max(0, entry.input_tokens || 0);
       const cacheReadTokens = Number.isFinite(entry.cache_read_tokens) ? Math.max(0, entry.cache_read_tokens) : 0;
       const outputTokens = Number.isFinite(entry.output_tokens) ? Math.max(0, entry.output_tokens) : 0;
@@ -29088,13 +29277,12 @@ function parseTranscriptFile(transcriptPath) {
       const ts = Date.parse(entry.created_at || "");
       if (Number.isFinite(ts)) lastPlannerMs = ts;
       turnsCount += 1;
-      lastPlannerStep = stepIdx;
+      lastEventKind = "planner";
       lastModel = entry.model || lastModel;
       totalInput += inputTokens;
       totalCacheRead += cacheReadTokens;
       totalOutput += outputTokens;
       latest = {
-        step: stepIdx,
         model: lastModel,
         inputTokens,
         cacheReadTokens,
@@ -29105,10 +29293,9 @@ function parseTranscriptFile(transcriptPath) {
       };
     }
   }
-  const isCompacted = lastCheckpointStep > lastPlannerStep;
-  return {
+  const parsed = {
     latest,
-    isCompacted,
+    isCompacted: lastEventKind === "checkpoint",
     turnsCount,
     firstUserText,
     lastModel,
@@ -29117,13 +29304,20 @@ function parseTranscriptFile(transcriptPath) {
     totalOutput,
     lastActivityAt,
     lastStepType,
-    pendingReply: lastUserInputMs > lastPlannerMs && Date.now() - lastUserInputMs < 6e4
+    lastUserInputMs,
+    lastPlannerMs
   };
+  transcriptParseCache.set(transcriptPath, { mtimeMs: stat.mtimeMs, size: stat.size, parsed });
+  if (transcriptParseCache.size > 32) {
+    const firstKey = transcriptParseCache.keys().next().value;
+    transcriptParseCache.delete(firstKey);
+  }
+  return parsed;
 }
 async function fetchConversationMetadata(env = process.env) {
   const addr = env.ANTIGRAVITY_LS_ADDRESS;
   const csrf = env.ANTIGRAVITY_CSRF_TOKEN;
-  if (!addr || !csrf) return /* @__PURE__ */ new Map();
+  if (!addr || !csrf || !isLoopbackAddress(addr)) return /* @__PURE__ */ new Map();
   try {
     const res = await fetch(`http://${addr}/product.v1.ConversationService/ListConversations`, {
       method: "POST",
@@ -29140,6 +29334,7 @@ async function fetchConversationMetadata(env = process.env) {
     const map2 = /* @__PURE__ */ new Map();
     for (const c of data.conversations || []) {
       if (!isValidConversationId(c.id)) continue;
+      if (c.metadata?.parentConversationId) continue;
       map2.set(c.id, {
         title: c.annotations?.title || c.state?.summary || "",
         projectId: c.metadata?.projectId || "",
@@ -29152,10 +29347,10 @@ async function fetchConversationMetadata(env = process.env) {
     return /* @__PURE__ */ new Map();
   }
 }
-function discoverSessions(brainDirs = defaultBrainDirs(), metaMap = /* @__PURE__ */ new Map(), hookState = null) {
+function discoverSessions(brainDirs = defaultBrainDirs(), metaMap = /* @__PURE__ */ new Map(), hookMap = /* @__PURE__ */ new Map()) {
+  const knownSubagents = collectKnownSubagentIds(brainDirs);
   const seen = /* @__PURE__ */ new Set();
   const list = [];
-  const byConv = hookState?.byConversation || {};
   for (const dir of brainDirs) {
     if (!dir || !existsSync(dir)) continue;
     let entries = [];
@@ -29166,8 +29361,11 @@ function discoverSessions(brainDirs = defaultBrainDirs(), metaMap = /* @__PURE__
     }
     for (const ent of entries) {
       if (!ent.isDirectory() || seen.has(ent.name) || !isValidConversationId(ent.name)) continue;
+      if (knownSubagents.has(ent.name)) continue;
       const transcriptPath = resolve(dir, ent.name, ".system_generated", "logs", "transcript.jsonl");
       if (!isPathInsideDir(transcriptPath, dir) || !existsSync(transcriptPath)) continue;
+      const meta = metaMap.get(ent.name);
+      if (!meta && isSubagentTranscript(transcriptPath)) continue;
       let stat;
       try {
         stat = statSync(transcriptPath);
@@ -29175,30 +29373,30 @@ function discoverSessions(brainDirs = defaultBrainDirs(), metaMap = /* @__PURE__
         continue;
       }
       seen.add(ent.name);
-      const meta = metaMap.get(ent.name);
-      const hookEntry = byConv[ent.name] || null;
+      const hookEntry = hookMap.get(ent.name) || null;
       const tailMs = extractTailActivityMs(transcriptPath);
       const metaMs = meta?.updateTime ? Date.parse(meta.updateTime) : 0;
-      const hookMs = hookEntry?.updatedAt ? Date.parse(hookEntry.updatedAt) : 0;
+      const hookMs = hookEntry?.updatedMs || 0;
       const activityMs = Math.max(
         tailMs || 0,
         Number.isFinite(metaMs) ? metaMs : 0,
-        Number.isFinite(hookMs) ? hookMs : 0
+        hookMs
       ) || stat.mtimeMs;
-      const isHookActive = hookState?.activeConversationId === ent.name;
+      const projectIdKey = meta?.projectId ? normalizeProjectKey(`proj:${meta.projectId}`) : "";
+      const workspaceKey = hookEntry?.workspaceKey || "";
+      const projectKeys = [projectIdKey, workspaceKey].filter(Boolean);
       list.push({
         id: ent.name,
         transcriptPath,
         activityMs,
         title: meta?.title || "",
-        projectId: meta?.projectId || "",
-        projectKey: normalizeProjectKey(meta?.projectId || hookEntry?.projectKey || ""),
+        projectKey: projectKeys[0] || "",
+        projectKeys,
         projectName: hookEntry?.projectName || "",
         runState: meta?.runState || "",
         updateTime: meta?.updateTime || new Date(activityMs).toISOString(),
         hookEvent: hookEntry?.event || "",
-        hookMs: Number.isFinite(hookMs) ? hookMs : 0,
-        isHookActive
+        hookMs
       });
     }
   }
@@ -29225,11 +29423,36 @@ async function getContextSnapshot(options = {}) {
     includeMetadata = true,
     updateInfo = null
   } = options;
-  const hookState = readActiveSessionsState(dataDir);
+  const hookMap = readHookSessionsMap(dataDir);
   const metaMap = includeMetadata ? await fetchConversationMetadata() : /* @__PURE__ */ new Map();
-  const sessions = discoverSessions(brainDirs, metaMap, hookState);
   const requestedId = isValidConversationId(conversationId) ? conversationId : "";
-  const selected = requestedId && sessions.find((s) => s.id === requestedId) || sessions[0] || null;
+  let selected = null;
+  if (requestedId) {
+    const directPath = resolveTranscriptPath(requestedId, brainDirs);
+    if (directPath) {
+      const meta = metaMap.get(requestedId);
+      const hookEntry = hookMap.get(requestedId) || null;
+      const projectIdKey = meta?.projectId ? normalizeProjectKey(`proj:${meta.projectId}`) : "";
+      const workspaceKey = hookEntry?.workspaceKey || "";
+      const projectKeys = [projectIdKey, workspaceKey].filter(Boolean);
+      selected = {
+        id: requestedId,
+        transcriptPath: directPath,
+        title: meta?.title || "",
+        projectKey: projectKeys[0] || "",
+        projectKeys,
+        projectName: hookEntry?.projectName || "",
+        runState: meta?.runState || "",
+        updateTime: meta?.updateTime || "",
+        hookEvent: hookEntry?.event || "",
+        hookMs: hookEntry?.updatedMs || 0
+      };
+    }
+  }
+  if (!selected) {
+    const sessions = discoverSessions(brainDirs, metaMap, hookMap);
+    selected = sessions[0] || null;
+  }
   if (!selected) {
     const settings2 = readMonitorSettings(dataDir, explicitProjectKey);
     return {
@@ -29241,8 +29464,11 @@ async function getContextSnapshot(options = {}) {
       update: updateInfo
     };
   }
-  const resolvedProjectKey = normalizeProjectKey(explicitProjectKey || selected.projectKey || "");
-  const settings = readMonitorSettings(dataDir, resolvedProjectKey);
+  const lookupKeys = [
+    ...selected.projectKeys,
+    ...explicitProjectKey ? [explicitProjectKey] : []
+  ].filter(Boolean);
+  const settings = readMonitorSettings(dataDir, lookupKeys);
   const parsed = parseTranscriptFile(selected.transcriptPath);
   const latest = parsed?.latest || null;
   const currentContext = latest ? latest.totalContext : 0;
@@ -29255,14 +29481,16 @@ async function getContextSnapshot(options = {}) {
   }) : "ok";
   const now = Date.now();
   const hookRunning = (selected.hookEvent === "pre-invocation" || selected.hookEvent === "post-invocation") && now - selected.hookMs < 45e3;
-  const isRunning = selected.runState === "RUN_STATE_RUNNING" || hookRunning || Boolean(parsed?.pendingReply);
+  const pendingReply = parsed && parsed.lastUserInputMs > parsed.lastPlannerMs && now - parsed.lastUserInputMs < 6e4;
+  const isRunning = selected.runState === "RUN_STATE_RUNNING" || hookRunning || Boolean(pendingReply);
   return {
     ok: true,
     generatedAt: (/* @__PURE__ */ new Date()).toISOString(),
     session: {
       id: selected.id,
       title: selected.title || parsed?.firstUserText || "\u0422\u0435\u043A\u0443\u0449\u0430\u044F \u0441\u0435\u0441\u0441\u0438\u044F",
-      projectKey: resolvedProjectKey,
+      projectKey: lookupKeys[0] || "",
+      projectKeys: lookupKeys,
       projectName: selected.projectName || "",
       runState: isRunning ? "RUN_STATE_RUNNING" : selected.runState || "RUN_STATE_IDLE",
       isRunning,
@@ -29391,24 +29619,35 @@ var currentDir = dirname2(fileURLToPath(import.meta.url));
 var APP_URI = "ui://context-monitor/app.html";
 var DATA_DIR = resolveDataDir();
 var VERSION = true ? "1.0.0" : "1.0.0";
+var UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1e3;
+var UPDATE_RETRY_INTERVAL_MS = 15 * 60 * 1e3;
 var cachedUpdate = null;
-var updatePromise = null;
+var updateInFlight = false;
+var lastUpdateAttemptMs = 0;
 function getUpdateStatusNonBlocking() {
-  if (!updatePromise) {
-    updatePromise = checkForUpdates({ currentVersion: VERSION, dataDir: DATA_DIR }).then((res) => {
+  const now = Date.now();
+  const ttl = cachedUpdate?.checked ? UPDATE_CHECK_INTERVAL_MS : UPDATE_RETRY_INTERVAL_MS;
+  if (!updateInFlight && now - lastUpdateAttemptMs >= ttl) {
+    updateInFlight = true;
+    lastUpdateAttemptMs = now;
+    checkForUpdates({ currentVersion: VERSION, dataDir: DATA_DIR }).then((res) => {
       cachedUpdate = res;
-      return res;
-    }).catch(() => cachedUpdate);
+    }).catch(() => {
+    }).finally(() => {
+      updateInFlight = false;
+    });
   }
   return cachedUpdate;
 }
 function extractContextIds(args, extra) {
   const meta = extra?._meta || {};
-  const candidateId = args?.conversationId || meta["com.google.antigravity/conversationId"] || meta.conversationId || process.env.ANTIGRAVITY_CONVERSATION_ID || "";
-  const projectKey = args?.projectKey || meta["com.google.antigravity/projectId"] || meta.projectId || process.env.ANTIGRAVITY_PROJECT_ID || "";
+  const candidateId = args?.conversationId || meta["com.google.antigravity/conversationId"] || meta.conversationId || meta.conversation_id || "";
+  const projectKey = args?.projectKey || meta["com.google.antigravity/projectId"] || meta.projectId || "";
+  const projectKeys = Array.isArray(args?.projectKeys) ? args.projectKeys.filter((k2) => typeof k2 === "string") : [];
   return {
     conversationId: isValidConversationId(candidateId) ? candidateId : "",
-    projectKey: typeof projectKey === "string" ? projectKey : ""
+    projectKey: typeof projectKey === "string" ? projectKey : "",
+    projectKeys
   };
 }
 function summarizeSnapshot(snap) {
@@ -29422,10 +29661,6 @@ function summarizeSnapshot(snap) {
     `\u0418\u0437 \u043A\u044D\u0448\u0430: ${fmtNum(u2.cacheReadTokens)}, \u043D\u043E\u0432\u043E\u0435 \u0437\u0430 \u0448\u0430\u0433: ${fmtNum(u2.inputTokens)}, \u043E\u0442\u0432\u0435\u0442 \u043C\u043E\u0434\u0435\u043B\u0438: ${fmtNum(u2.outputTokens)}`,
     `\u041A\u044D\u0448 \u0437\u0430 \u0441\u0435\u0441\u0441\u0438\u044E: ${fmtTokensRu(u2.totalCacheRead)}`
   ].join("\n");
-}
-function resolveAppHtmlPath() {
-  if (process.env.CONTEXT_MONITOR_HTML) return process.env.CONTEXT_MONITOR_HTML;
-  return join3(currentDir, "app.html");
 }
 var server = new McpServer({
   name: "context-monitor",
@@ -29445,7 +29680,7 @@ N3(
     }
   },
   async () => {
-    const html = readFileSync3(resolveAppHtmlPath(), "utf8");
+    const html = readFileSync3(join3(currentDir, "app.html"), "utf8");
     return {
       contents: [
         {
@@ -29531,6 +29766,7 @@ server.registerTool(
     inputSchema: {
       window: external_exports.number().min(MIN_WINDOW).max(MAX_WINDOW),
       projectKey: external_exports.string().optional(),
+      projectKeys: external_exports.array(external_exports.string()).max(4).optional(),
       conversationId: external_exports.string().optional()
     },
     _meta: {
@@ -29540,8 +29776,8 @@ server.registerTool(
     }
   },
   async (args, extra) => {
-    const { conversationId, projectKey } = extractContextIds(args, extra);
-    writeMonitorSettings({ window: args.window, projectKey }, DATA_DIR);
+    const { conversationId, projectKey, projectKeys } = extractContextIds(args, extra);
+    writeMonitorSettings({ window: args.window, projectKey, projectKeys }, DATA_DIR);
     const snap = await getContextSnapshot({
       conversationId,
       projectKey,
