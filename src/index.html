@@ -52,20 +52,59 @@
       min-width: 0;
       flex: 1;
     }
+    .cm-session-text {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      min-width: 0;
+      flex: 1;
+    }
     .cm-session-title {
       margin: 0;
       font-size: 13px;
+      font-weight: 500;
+      line-height: 1.25;
+      color: var(--fg);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      flex: 0 1 auto;
+    }
+    .cm-session-model {
+      font-size: 11.5px;
       font-weight: 500;
       line-height: 1.25;
       color: var(--dim);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      flex: 0 1 auto;
     }
     .cm-refresh {
       width: 30px;
       height: 30px;
       flex: none;
+      transition:
+        background-color var(--dur-hover) var(--ease),
+        color var(--dur-hover) var(--ease),
+        scale 120ms var(--ease);
+    }
+    .cm-refresh:active {
+      scale: 0.88;
+    }
+    .cm-refresh.is-done {
+      background: color-mix(in srgb, var(--ok) 18%, transparent);
+      color: var(--ok);
+    }
+    .cm-refresh svg {
+      transition: opacity 160ms var(--ease), scale 180ms var(--ease);
+    }
+    @keyframes cm-refresh-spin {
+      from { rotate: 0deg; }
+      to { rotate: 360deg; }
+    }
+    .cm-spin-once {
+      animation: cm-refresh-spin 480ms cubic-bezier(0.22, 1, 0.36, 1) infinite;
     }
     #heroContent {
       display: flex;
@@ -129,21 +168,22 @@
       opacity: 0.65;
       pointer-events: none;
     }
-    .cm-status-line {
+    .cm-status-row {
       display: flex;
       align-items: center;
+      justify-content: space-between;
       gap: 8px;
+      min-width: 0;
+    }
+    .cm-status-text {
       font-size: 12.5px;
       line-height: 1.35;
       font-weight: 500;
       color: var(--fg);
+      min-width: 0;
     }
-    .cm-chips-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      flex-wrap: wrap;
+    .cm-status-chip {
+      flex: none;
     }
     .cm-card .t-chip {
       height: 24px;
@@ -173,13 +213,15 @@
     .cm-section-title b {
       font-weight: 700;
     }
+    .cm-grid-wrap {
+      position: relative;
+    }
     .cm-grid {
       display: grid;
       grid-template-columns: repeat(2, minmax(0, 1fr));
       gap: 8px;
     }
     .cm-tile {
-      position: relative;
       display: flex;
       flex-direction: column;
       gap: 4px;
@@ -187,6 +229,12 @@
       border-radius: var(--radius-12);
       min-width: 0;
       outline: none;
+      cursor: default;
+      transition: background-color var(--dur-hover) var(--ease);
+    }
+    .cm-tile:hover,
+    .cm-tile:focus-visible {
+      background: var(--hover-strong);
     }
     .cm-tile-head {
       display: flex;
@@ -224,31 +272,34 @@
       text-overflow: ellipsis;
       white-space: nowrap;
     }
-    .cm-popover {
+    .cm-grid-tooltip {
       position: absolute;
-      bottom: calc(100% + 6px);
+      left: 50%;
+      bottom: calc(100% + 10px);
       z-index: 30;
-      width: 210px;
-      max-width: calc(100vw - 36px);
-      padding: 8px 10px;
+      width: min(296px, 100%);
+      padding: 8px 12px;
       border-radius: 12px;
       background: var(--fg);
       color: var(--ground);
       box-shadow: var(--sh-pop);
       font-size: 11.5px;
       font-weight: 500;
-      line-height: 1.35;
+      line-height: 1.38;
+      text-align: center;
       pointer-events: none;
       opacity: 0;
-      translate: 0 4px;
-      transition: opacity 140ms var(--ease), translate 140ms var(--ease);
+      translate: -50% 6px;
+      scale: 0.97;
+      transition:
+        opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+        translate 240ms cubic-bezier(0.22, 1, 0.36, 1),
+        scale 240ms cubic-bezier(0.22, 1, 0.36, 1);
     }
-    .cm-tile:nth-child(odd) .cm-popover { left: 0; }
-    .cm-tile:nth-child(even) .cm-popover { right: 0; }
-    .cm-tile:hover .cm-popover,
-    .cm-tile:focus-visible .cm-popover {
+    .cm-grid-tooltip.is-visible {
       opacity: 1;
-      translate: 0 0;
+      translate: -50% 0;
+      scale: 1;
     }
     .cm-seg-full {
       width: 100%;
@@ -349,12 +400,18 @@
       <div class="cm-head">
         <div class="cm-session-meta">
           <span id="sessionDot" class="t-dot idle"></span>
-          <p id="sessionTitle" class="cm-session-title">Контекст сессии</p>
+          <div class="cm-session-text">
+            <p id="sessionTitle" class="cm-session-title">Контекст сессии</p>
+            <span id="sessionModel" class="cm-session-model" hidden></span>
+          </div>
         </div>
         <button id="refreshBtn" class="t-btn ib cm-refresh" type="button" title="Обновить" aria-label="Обновить">
-          <svg id="refreshIcon" class="t-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg id="refreshIcon" class="t-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
             <path d="M21 3v6h-6"/>
+          </svg>
+          <svg id="refreshDoneIcon" class="t-ic" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+            <path d="M5 13l4 4L19 7"/>
           </svg>
         </button>
       </div>

@@ -11,11 +11,16 @@ let pollIntervalMs = 3000;
 let canSendMessage = false;
 let canOpenLinks = false;
 let customInputFocused = false;
+let refreshFeedbackTimer = null;
+let tooltipHideTimer = null;
+let lastStatsKey = '';
 
 const sessionDotEl = document.getElementById('sessionDot');
 const sessionTitleEl = document.getElementById('sessionTitle');
+const sessionModelEl = document.getElementById('sessionModel');
 const refreshBtnEl = document.getElementById('refreshBtn');
 const refreshIconEl = document.getElementById('refreshIcon');
+const refreshDoneIconEl = document.getElementById('refreshDoneIcon');
 const heroContentEl = document.getElementById('heroContent');
 const statsCardEl = document.getElementById('statsCard');
 const controlsCardEl = document.getElementById('controlsCard');
@@ -113,6 +118,7 @@ function fmtStepToken(n) {
 
 function renderHeader(snap) {
   const session = snap?.session;
+  const model = snap?.usage?.model || '';
   const isRunning = Boolean(session?.isRunning);
   sessionDotEl.className = isRunning ? 't-dot cm-dot-pulse' : 't-dot idle';
   if (session?.projectName) {
@@ -124,6 +130,14 @@ function renderHeader(snap) {
   } else {
     sessionTitleEl.textContent = 'Контекст сессии';
     sessionTitleEl.title = '';
+  }
+  if (model) {
+    sessionModelEl.textContent = `· ${model}`;
+    sessionModelEl.title = model;
+    sessionModelEl.hidden = false;
+  } else {
+    sessionModelEl.textContent = '';
+    sessionModelEl.hidden = true;
   }
 }
 
@@ -195,62 +209,62 @@ function renderSnapshot(snap) {
     </div>
 
     <div class="t-pocket">
-      <div class="cm-status-line">
-        <span class="${meta.dotClass}"></span>
-        <span>${esc(meta.text)}</span>
-      </div>
-      <div class="cm-chips-row">
-        <span class="${meta.chipClass}"><span class="${meta.chipDot}"></span>${esc(meta.chipLabel)}</span>
-        <span class="t-chip">${snap.session.isRunning ? 'Идёт шаг' : esc(u.model || 'Ждёт запроса')}</span>
+      <div class="cm-status-row">
+        <span class="cm-status-text">${esc(meta.text)}</span>
+        <span class="${meta.chipClass} cm-status-chip"><span class="${meta.chipDot}"></span>${esc(meta.chipLabel)}</span>
       </div>
     </div>
   `;
 
   statsCardEl.hidden = false;
-  statsCardEl.innerHTML = `
+  const statsKey = `${u.turnsCount}|${u.cacheReadTokens}|${u.inputTokens}|${u.outputTokens}|${u.totalCacheRead}`;
+  if (statsKey !== lastStatsKey) {
+    lastStatsKey = statsKey;
+    statsCardEl.innerHTML = `
     <div class="cm-section-head">
       <h3 class="cm-section-title">Расход <b>токенов</b></h3>
       <span class="t-chip s22 num">${esc(formatSteps(u.turnsCount))}</span>
     </div>
 
-    <div class="cm-grid">
-      <div class="t-tile cm-tile" tabindex="0">
-        <div class="cm-tile-head">
-          <span class="cm-tile-label">Из кэша</span>
-          <span class="cm-help-dot" aria-hidden="true">?</span>
+    <div class="cm-grid-wrap">
+      <div id="statsTooltip" class="cm-grid-tooltip" role="tooltip" aria-hidden="true"></div>
+      <div class="cm-grid">
+        <div class="t-tile cm-tile" tabindex="0" data-tip="История переписки, которую модель перечитала из кэша на последнем шаге">
+          <div class="cm-tile-head">
+            <span class="cm-tile-label">Из кэша</span>
+            <span class="cm-help-dot" aria-hidden="true">?</span>
+          </div>
+          <span class="cm-tile-val">${esc(fmtStepToken(u.cacheReadTokens))}</span>
         </div>
-        <span class="cm-tile-val">${esc(fmtStepToken(u.cacheReadTokens))}</span>
-        <span class="cm-popover" role="tooltip">История переписки, которую модель перечитала из кэша на последнем шаге</span>
-      </div>
 
-      <div class="t-tile cm-tile" tabindex="0">
-        <div class="cm-tile-head">
-          <span class="cm-tile-label">Новое за шаг</span>
-          <span class="cm-help-dot" aria-hidden="true">?</span>
+        <div class="t-tile cm-tile" tabindex="0" data-tip="Свежие данные на последнем шаге: сообщение, файлы и ответы инструментов">
+          <div class="cm-tile-head">
+            <span class="cm-tile-label">Новое за шаг</span>
+            <span class="cm-help-dot" aria-hidden="true">?</span>
+          </div>
+          <span class="cm-tile-val">${esc(fmtStepToken(u.inputTokens))}</span>
         </div>
-        <span class="cm-tile-val">${esc(fmtStepToken(u.inputTokens))}</span>
-        <span class="cm-popover" role="tooltip">Свежие данные на последнем шаге: сообщение, файлы и ответы инструментов</span>
-      </div>
 
-      <div class="t-tile cm-tile" tabindex="0">
-        <div class="cm-tile-head">
-          <span class="cm-tile-label">Ответ модели</span>
-          <span class="cm-help-dot" aria-hidden="true">?</span>
+        <div class="t-tile cm-tile" tabindex="0" data-tip="Токены, которые модель сгенерировала в последнем ответе">
+          <div class="cm-tile-head">
+            <span class="cm-tile-label">Ответ модели</span>
+            <span class="cm-help-dot" aria-hidden="true">?</span>
+          </div>
+          <span class="cm-tile-val">${esc(fmtStepToken(u.outputTokens))}</span>
         </div>
-        <span class="cm-tile-val">${esc(fmtStepToken(u.outputTokens))}</span>
-        <span class="cm-popover" role="tooltip">Токены, которые модель сгенерировала в последнем ответе</span>
-      </div>
 
-      <div class="t-tile cm-tile" tabindex="0">
-        <div class="cm-tile-head">
-          <span class="cm-tile-label">Кэш за сессию</span>
-          <span class="cm-help-dot" aria-hidden="true">?</span>
+        <div class="t-tile cm-tile" tabindex="0" data-tip="Всего прочитано из кэша за сессию: ${esc(fmtNum(u.totalCacheRead))} ${plural(u.totalCacheRead, 'токен', 'токена', 'токенов')}">
+          <div class="cm-tile-head">
+            <span class="cm-tile-label">Кэш за сессию</span>
+            <span class="cm-help-dot" aria-hidden="true">?</span>
+          </div>
+          <span class="cm-tile-val">${esc(fmtTokensRu(u.totalCacheRead))}</span>
         </div>
-        <span class="cm-tile-val">${esc(fmtTokensRu(u.totalCacheRead))}</span>
-        <span class="cm-popover" role="tooltip">Всего прочитано из кэша за сессию: ${esc(fmtNum(u.totalCacheRead))} ${plural(u.totalCacheRead, 'токен', 'токена', 'токенов')}</span>
       </div>
     </div>
   `;
+    bindStatsTooltips();
+  }
 
   const presets = [
     { k: 150, label: '150 тыс.' },
@@ -371,12 +385,66 @@ function renderSnapshot(snap) {
   }
 }
 
+function bindStatsTooltips() {
+  const tipEl = document.getElementById('statsTooltip');
+  const gridEl = statsCardEl.querySelector('.cm-grid');
+  if (!tipEl || !gridEl) return;
+
+  const showTip = (text) => {
+    if (tooltipHideTimer) {
+      clearTimeout(tooltipHideTimer);
+      tooltipHideTimer = null;
+    }
+    tipEl.textContent = text;
+    tipEl.setAttribute('aria-hidden', 'false');
+    tipEl.classList.add('is-visible');
+  };
+
+  const scheduleHide = () => {
+    if (tooltipHideTimer) clearTimeout(tooltipHideTimer);
+    tooltipHideTimer = setTimeout(() => {
+      tipEl.classList.remove('is-visible');
+      tipEl.setAttribute('aria-hidden', 'true');
+    }, 120);
+  };
+
+  gridEl.querySelectorAll('.cm-tile[data-tip]').forEach((tile) => {
+    const text = tile.getAttribute('data-tip') || '';
+    tile.addEventListener('pointerenter', () => showTip(text));
+    tile.addEventListener('pointerleave', scheduleHide);
+    tile.addEventListener('focus', () => showTip(text));
+    tile.addEventListener('blur', scheduleHide);
+  });
+}
+
+function showRefreshDone() {
+  if (refreshFeedbackTimer) clearTimeout(refreshFeedbackTimer);
+  refreshIconEl.hidden = true;
+  refreshDoneIconEl.hidden = false;
+  refreshBtnEl.classList.add('is-done');
+  refreshFeedbackTimer = setTimeout(() => {
+    refreshDoneIconEl.hidden = true;
+    refreshIconEl.hidden = false;
+    refreshBtnEl.classList.remove('is-done');
+    refreshFeedbackTimer = null;
+  }, 1100);
+}
+
 async function refreshSnapshot(manual = false) {
   if (inFlight) return;
   inFlight = true;
+  const startedAt = Date.now();
+  let ok = false;
   if (manual) {
-    refreshBtnEl.disabled = true;
-    refreshIconEl.classList.add('t-spin-slow');
+    if (refreshFeedbackTimer) {
+      clearTimeout(refreshFeedbackTimer);
+      refreshFeedbackTimer = null;
+    }
+    refreshDoneIconEl.hidden = true;
+    refreshIconEl.hidden = false;
+    refreshBtnEl.classList.remove('is-done');
+    refreshBtnEl.setAttribute('aria-busy', 'true');
+    refreshIconEl.classList.add('cm-spin-once');
   }
   try {
     const result = await app.callServerTool({
@@ -385,13 +453,22 @@ async function refreshSnapshot(manual = false) {
     });
     if (result?.structuredContent) {
       renderSnapshot(result.structuredContent);
+      ok = true;
     }
   } catch {
     if (manual) notify('Не удалось обновить данные контекста', 'alert');
   } finally {
+    if (manual) {
+      const elapsed = Date.now() - startedAt;
+      const minSpinMs = 420;
+      if (elapsed < minSpinMs) {
+        await new Promise((r) => setTimeout(r, minSpinMs - elapsed));
+      }
+      refreshIconEl.classList.remove('cm-spin-once');
+      refreshBtnEl.removeAttribute('aria-busy');
+      if (ok) showRefreshDone();
+    }
     inFlight = false;
-    refreshBtnEl.disabled = false;
-    refreshIconEl.classList.remove('t-spin-slow');
   }
 }
 
