@@ -1,5 +1,5 @@
 {
-  "name": "@kockers-development/context-monitor",
+  "name": "@kockers-development/context-guard",
   "version": "1.0.0",
   "description": "Хук контроля заполнения контекста для Antigravity — напоминает сохранить HANDOFF и выполнить /compact при 85% лимита",
   "private": true,

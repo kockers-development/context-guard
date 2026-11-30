@@ -1,4 +1,4 @@
-# Context Monitor
+# Context Guard
 
 Лёгкий hook-плагин для Antigravity: следит за заполнением контекста в каждом чате и при приближении к лимиту предупреждает агента, чтобы он сохранил состояние работы (`HANDOFF` и память) и предложил выполнить `/compact`.
 
@@ -21,26 +21,26 @@
 ### Через Antigravity CLI (рекомендуется)
 
 ```bash
-agy plugin install https://github.com/kockers-development/context-monitor
+agy plugin install https://github.com/kockers-development/context-guard
 ```
 
 ### На Windows (PowerShell)
 
 ```powershell
-irm https://raw.githubusercontent.com/kockers-development/context-monitor/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/kockers-development/context-guard/main/scripts/install.ps1 | iex
 ```
 
 ### На macOS и Linux
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/kockers-development/context-monitor/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/kockers-development/context-guard/main/scripts/install.sh | sh
 ```
 
 После установки перезапусти Antigravity — хук заработает автоматически во всех чатах.
 
 ## Настройка лимита
 
-По умолчанию используется окно `250 000` токенов. Чтобы задать общий лимит или лимит для конкретного проекта, отредактируй файл `${PLUGIN_DATA}/settings.json` (на Windows обычно `~/.gemini/antigravity/plugin_data/context-monitor/settings.json`):
+По умолчанию используется окно `250 000` токенов. Чтобы задать общий лимит или лимит для конкретного проекта, отредактируй файл `${PLUGIN_DATA}/settings.json` (на Windows обычно `~/.gemini/antigravity/plugin_data/context-guard/settings.json`):
 
 ```json
 {

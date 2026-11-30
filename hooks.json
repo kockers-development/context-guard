@@ -1,5 +1,5 @@
 {
-  "context-monitor": {
+  "context-guard": {
     "PreInvocation": [
       {
         "type": "command",

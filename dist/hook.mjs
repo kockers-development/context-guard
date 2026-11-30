@@ -99,7 +99,7 @@ function resolveDataDir(argv = process.argv, env = process.env) {
     return resolve(env.PLUGIN_DATA.trim());
   }
   const base = env.LOCALAPPDATA || join(homedir(), ".config");
-  return join(base, "antigravity-context-monitor");
+  return join(base, "antigravity-context-guard");
 }
 function settingsPath(dataDir = resolveDataDir()) {
   return join(dataDir, "settings.json");

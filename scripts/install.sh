@@ -1,8 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="kockers-development/context-monitor"
-PLUGIN_DIR="${HOME}/.gemini/config/plugins/context-monitor"
+REPO="kockers-development/context-guard"
+PLUGIN_DIR="${HOME}/.gemini/config/plugins/context-guard"
 
 if ! command -v node >/dev/null 2>&1; then
   echo "Node.js 20+ не найден в PATH. Установи Node.js и повтори запуск." >&2
@@ -19,20 +19,20 @@ mkdir -p "$(dirname "$PLUGIN_DIR")"
 
 if command -v git >/dev/null 2>&1; then
   if [ -d "$PLUGIN_DIR/.git" ]; then
-    echo "Обновляю context-monitor..."
+    echo "Обновляю context-guard..."
     git -C "$PLUGIN_DIR" pull --ff-only
   else
     rm -rf "$PLUGIN_DIR"
-    echo "Устанавливаю context-monitor из GitHub..."
+    echo "Устанавливаю context-guard из GitHub..."
     git clone --depth 1 "https://github.com/${REPO}.git" "$PLUGIN_DIR"
   fi
 else
   TMP_DIR="$(mktemp -d)"
   trap 'rm -rf "$TMP_DIR"' EXIT
-  echo "Скачиваю архив context-monitor..."
+  echo "Скачиваю архив context-guard..."
   curl -fsSL "https://github.com/${REPO}/archive/refs/heads/main.tar.gz" | tar -xz -C "$TMP_DIR"
   rm -rf "$PLUGIN_DIR"
-  mv "$TMP_DIR/context-monitor-main" "$PLUGIN_DIR"
+  mv "$TMP_DIR/context-guard-main" "$PLUGIN_DIR"
 fi
 
 echo "Готово: $PLUGIN_DIR"
