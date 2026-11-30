@@ -33,9 +33,9 @@ if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $
     Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
     $src = Join-Path $extractDir "context-monitor-main"
     New-Item -ItemType Directory -Force -Path "$PluginDir\assets", "$PluginDir\dist" | Out-Null
-    Copy-Item "$src\plugin.json", "$src\mcp_config.json", "$src\hooks.json", "$src\README.md", "$src\LICENSE", "$src\SECURITY.md" "$PluginDir\" -Force
+    Copy-Item "$src\plugin.json", "$src\hooks.json", "$src\README.md", "$src\LICENSE", "$src\SECURITY.md" "$PluginDir\" -Force
     Copy-Item "$src\assets\logo.svg" "$PluginDir\assets\" -Force
-    Copy-Item "$src\dist\app.html", "$src\dist\server.mjs", "$src\dist\hook.mjs" "$PluginDir\dist\" -Force
+    Copy-Item "$src\dist\hook.mjs" "$PluginDir\dist\" -Force
   } finally {
     Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
     Remove-Item $extractDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -43,4 +43,4 @@ if ((Get-Command git -ErrorAction SilentlyContinue) -and (Test-Path (Join-Path $
 }
 
 Write-Host "Готово: $PluginDir"
-Write-Host "Открой боковую панель в Antigravity: кнопка '+' -> Context."
+Write-Host "Перезапусти Antigravity — хук автоматически предупредит агента на 85% лимита контекста."

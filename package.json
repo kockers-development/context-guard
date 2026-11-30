@@ -1,7 +1,7 @@
 {
   "name": "@kockers-development/context-monitor",
   "version": "1.0.0",
-  "description": "Живая боковая панель заполнения контекста и расхода токенов для Antigravity",
+  "description": "Хук контроля заполнения контекста для Antigravity — напоминает сохранить HANDOFF и выполнить /compact при 85% лимита",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -9,11 +9,6 @@
     "build": "node scripts/build.mjs",
     "test": "node --test test/*.test.mjs",
     "check": "npm run build && npm test"
-  },
-  "dependencies": {
-    "@modelcontextprotocol/ext-apps": "^1.0.0",
-    "@modelcontextprotocol/sdk": "^1.12.0",
-    "zod": "^3.24.0"
   },
   "devDependencies": {
     "esbuild": "^0.25.0"

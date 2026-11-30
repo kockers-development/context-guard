@@ -672,6 +672,8 @@ export async function getContextSnapshot(options = {}) {
   const {
     conversationId = '',
     projectKey: explicitProjectKey = '',
+    transcriptPath: explicitTranscriptPath = '',
+    strict = false,
     brainDirs = defaultBrainDirs(),
     dataDir = resolveDataDir(),
     includeMetadata = true,
@@ -684,7 +686,12 @@ export async function getContextSnapshot(options = {}) {
 
   let selected = null;
   if (requestedId) {
-    const directPath = resolveTranscriptPath(requestedId, brainDirs);
+    let directPath = null;
+    if (explicitTranscriptPath && existsSync(explicitTranscriptPath) && brainDirs.some((d) => d && isPathInsideDir(explicitTranscriptPath, d))) {
+      directPath = resolve(explicitTranscriptPath);
+    } else {
+      directPath = resolveTranscriptPath(requestedId, brainDirs);
+    }
     if (directPath) {
       const meta = metaMap.get(requestedId);
       const hookEntry = hookMap.get(requestedId) || null;
@@ -706,7 +713,7 @@ export async function getContextSnapshot(options = {}) {
     }
   }
 
-  if (!selected) {
+  if (!selected && !(strict && requestedId)) {
     const sessions = discoverSessions(brainDirs, metaMap, hookMap);
     selected = sessions[0] || null;
   }
@@ -728,6 +735,14 @@ export async function getContextSnapshot(options = {}) {
     ...(explicitProjectKey ? [explicitProjectKey] : []),
   ].filter(Boolean);
   const settings = readMonitorSettings(dataDir, lookupKeys);
+  if (includeMetadata && settings.projectScoped && selected.projectKeys.length > 1) {
+    const missingKey = selected.projectKeys.find((k) => !readMonitorSettings(dataDir, [k]).projectScoped);
+    if (missingKey) {
+      try {
+        writeMonitorSettings({ window: settings.window, projectKeys: selected.projectKeys }, dataDir);
+      } catch {}
+    }
+  }
   const parsed = parseTranscriptFile(selected.transcriptPath);
   const latest = parsed?.latest || null;
   const currentContext = latest ? latest.totalContext : 0;
@@ -764,6 +779,7 @@ export async function getContextSnapshot(options = {}) {
       runState: isRunning ? 'RUN_STATE_RUNNING' : selected.runState || 'RUN_STATE_IDLE',
       isRunning,
       updateTime: parsed?.lastActivityAt || selected.updateTime,
+      lastUserInputMs: parsed?.lastUserInputMs || 0,
     },
     settings,
     usage: latest

@@ -3,7 +3,7 @@
   "name": "context-monitor",
   "displayName": "Context Monitor",
   "version": "1.0.0",
-  "description": "Боковая панель: следит за заполнением контекста и чтением кэша, сжимает сессию (/compact).",
+  "description": "Следит за заполнением контекста в каждом чате и при 85% лимита напоминает сохранить состояние и выполнить /compact.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "Kockers Development",
@@ -15,13 +15,8 @@
   "keywords": [
     "context",
     "tokens",
-    "cache",
     "compact",
+    "hooks",
     "monitor"
-  ],
-  "suggestedPrompts": [
-    "Открой панель контекста текущей сессии",
-    "Покажи, сколько токенов сейчас занято в контексте",
-    "Настрой лимит контекста для этого проекта на 250 тысяч"
   ]
 }
